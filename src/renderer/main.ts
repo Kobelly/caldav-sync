@@ -3181,10 +3181,35 @@ function visibleQueryRange(): { start: Date; end: Date } {
   }
 }
 
-async function hydrateEventsFromStore(opts: { pruneTags?: boolean } = {}): Promise<void> {
+/** How far beyond the visible range we keep expanded in memory for instant week flips. */
+const HYDRATE_PAD_DAYS = 56
+
+/** Inclusive ms range currently loaded into `events` from the object store. */
+let hydratedRangeMs: { start: number; end: number } | null = null
+
+function paddedQueryRange(): { start: Date; end: Date } {
   const { start, end } = visibleQueryRange()
+  return {
+    start: new Date(start.getFullYear(), start.getMonth(), start.getDate() - HYDRATE_PAD_DAYS),
+    end: new Date(end.getFullYear(), end.getMonth(), end.getDate() + HYDRATE_PAD_DAYS)
+  }
+}
+
+function visibleCoveredByHydrated(): boolean {
+  if (!hydratedRangeMs) return false
+  const { start, end } = visibleQueryRange()
+  return start.getTime() >= hydratedRangeMs.start && end.getTime() <= hydratedRangeMs.end
+}
+
+function invalidateHydratedRange(): void {
+  hydratedRangeMs = null
+}
+
+async function hydrateEventsFromStore(opts: { pruneTags?: boolean } = {}): Promise<void> {
+  const { start, end } = paddedQueryRange()
   const result = await api().getCalendarEvents(start.toISOString(), end.toISOString())
   events = mergeRemoteWithDirty(result.events)
+  hydratedRangeMs = { start: start.getTime(), end: end.getTime() }
   calendarLoaded = true
   if (result.lastSyncAt && result.lastSyncAt > 0) lastSyncedAt = result.lastSyncAt
   if (opts.pruneTags !== false) await pruneTagSettingsToDiscovered()
@@ -3225,6 +3250,7 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
     } catch (err) {
       if (!calendarLoaded && dirtyUids.size === 0) {
         events = []
+        invalidateHydratedRange()
         renderCalendar()
       }
       setError(err instanceof Error ? err.message : String(err))
@@ -3259,11 +3285,13 @@ async function loadEvents(forceRefresh = false): Promise<void> {
 }
 
 /**
- * Navigation: paint the new range immediately from in-memory events, then
- * refresh from the local object store in the background. Never block on network.
+ * Navigation: paint immediately from in-memory events. Only re-expand from the
+ * object store when the visible range falls outside the padded cache.
  */
 function ensureCalendarReady(): void {
   renderCalendar()
+  if (visibleCoveredByHydrated()) return
+
   const seq = ++navHydrateSeq
   if (navHydrateTimer) clearTimeout(navHydrateTimer)
   navHydrateTimer = setTimeout(() => {

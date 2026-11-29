@@ -300,6 +300,38 @@ function eventFromOccurrence(
   }
 }
 
+/** Parsed ICS cache — week nav was re-parsing ~1MB of objects on every flip. */
+const parsedObjectCache = new Map<
+  string,
+  { etag?: string; root: ICAL.Component; vevents: ICAL.Component[] }
+>()
+
+function invalidateParsedObjectCache(href?: string): void {
+  if (href) parsedObjectCache.delete(href)
+  else parsedObjectCache.clear()
+}
+
+function getParsedObject(obj: StoredCalendarObject): {
+  root: ICAL.Component
+  vevents: ICAL.Component[]
+} | null {
+  const cached = parsedObjectCache.get(obj.href)
+  if (cached && cached.etag === obj.etag) {
+    return { root: cached.root, vevents: cached.vevents }
+  }
+  try {
+    const jcal = ICAL.parse(obj.data)
+    const root = new ICAL.Component(jcal)
+    registerTimezones(root)
+    const vevents = root.getAllSubcomponents('vevent')
+    parsedObjectCache.set(obj.href, { etag: obj.etag, root, vevents })
+    return { root, vevents }
+  } catch {
+    parsedObjectCache.delete(obj.href)
+    return null
+  }
+}
+
 function expandSingleVevent(
   vevent: ICAL.Component,
   rangeStart: Date,
@@ -315,7 +347,10 @@ function expandSingleVevent(
 
   if (event.isRecurring()) {
     const out: CalendarEvent[] = []
-    const iterator = event.iterator()
+    // Start near the visible window — walking from DTSTART on every nav freezes the UI.
+    const iterStartMs = rangeStart.getTime() - 2 * 24 * 60 * 60 * 1000
+    const iterStart = ICAL.Time.fromJSDate(new Date(iterStartMs), true)
+    const iterator = event.iterator(iterStart)
     let next = iterator.next()
     let guard = 0
     while (next && guard < 5000) {
@@ -386,28 +421,34 @@ function expandVevent(
     const jcal = ICAL.parse(data)
     const comp = new ICAL.Component(jcal)
     registerTimezones(comp)
-    const vevents = comp.getAllSubcomponents('vevent')
-    if (vevents.length === 0) return []
-
-    // Exchange/DavMail packs series master + exceptions in one VCALENDAR.
-    // Expand masters (iterator applies same-file overrides); also parse standalone exceptions.
-    const out: CalendarEvent[] = []
-    for (const vevent of vevents) {
-      try {
-        const event = new ICAL.Event(vevent)
-        const isMaster = event.isRecurring()
-        const isException = Boolean(vevent.getFirstProperty('recurrence-id'))
-        if (isMaster || isException || vevents.length === 1) {
-          out.push(...expandSingleVevent(vevent, rangeStart, rangeEnd, meta))
-        }
-      } catch {
-        // skip malformed
-      }
-    }
-    return out
+    return expandParsedVevents(comp.getAllSubcomponents('vevent'), rangeStart, rangeEnd, meta)
   } catch {
     return []
   }
+}
+
+function expandParsedVevents(
+  vevents: ICAL.Component[],
+  rangeStart: Date,
+  rangeEnd: Date,
+  meta: { href?: string; etag?: string; calendarUrl?: string }
+): CalendarEvent[] {
+  if (vevents.length === 0) return []
+  // Exchange/DavMail packs series master + exceptions in one VCALENDAR.
+  const out: CalendarEvent[] = []
+  for (const vevent of vevents) {
+    try {
+      const event = new ICAL.Event(vevent)
+      const isMaster = event.isRecurring()
+      const isException = Boolean(vevent.getFirstProperty('recurrence-id'))
+      if (isMaster || isException || vevents.length === 1) {
+        out.push(...expandSingleVevent(vevent, rangeStart, rangeEnd, meta))
+      }
+    } catch {
+      // skip malformed
+    }
+  }
+  return out
 }
 
 /** Prefer RECURRENCE-ID exceptions over expanded series instances with the same uid. */
@@ -448,8 +489,10 @@ function expandStoredObjects(
   const events: CalendarEvent[] = []
   for (const obj of objects) {
     if (!obj.data) continue
+    const parsed = getParsedObject(obj)
+    if (!parsed) continue
     events.push(
-      ...expandVevent(obj.data, start, end, {
+      ...expandParsedVevents(parsed.vevents, start, end, {
         href: obj.href,
         etag: obj.etag,
         calendarUrl: obj.calendarUrl
@@ -635,7 +678,10 @@ async function syncCalendarByToken(
       })
     }
     upsertStoredObjects(upserts)
-    removeStoredObjects((bucket.deleted || []).map((d) => d.url).filter(Boolean) as string[])
+    for (const obj of upserts) invalidateParsedObjectCache(obj.href)
+    const deleted = (bucket.deleted || []).map((d) => d.url).filter(Boolean) as string[]
+    removeStoredObjects(deleted)
+    for (const href of deleted) invalidateParsedObjectCache(href)
 
     setCalendarSyncMeta({
       calendarUrl,
@@ -691,9 +737,11 @@ async function syncCalendarWindowed(
 
   if (emptyStore) {
     replaceCalendarObjects(calendarUrl, objects)
+    invalidateParsedObjectCache()
   } else {
     // Upsert window hits; leave unrelated hrefs alone (no reliable deletion without sync-token).
     upsertStoredObjects(objects)
+    for (const obj of objects) invalidateParsedObjectCache(obj.href)
   }
 
   const meta = getCalendarSyncMeta(calendarUrl)
@@ -860,6 +908,7 @@ function icsHasRecurrenceId(icsData: string): boolean {
 function bumpCacheAfterWrite(calendarUrl?: string): void {
   markCalendarsStale(calendarUrl ? [calendarUrl] : undefined)
   clearEventCache()
+  invalidateParsedObjectCache()
 }
 
 async function refreshStoredObjectAfterWrite(
@@ -877,6 +926,7 @@ async function refreshStoredObjectAfterWrite(
       data: fallbackData,
       calendarUrl
     })
+    invalidateParsedObjectCache(href)
     persistObjectStoreNow()
     return
   }
@@ -888,6 +938,7 @@ async function refreshStoredObjectAfterWrite(
       data: raw.data,
       calendarUrl
     })
+    invalidateParsedObjectCache(raw.url)
   } catch {
     // Leave store as-is; next sync will reconcile.
   }
