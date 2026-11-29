@@ -1164,8 +1164,8 @@ function applyEventTagAccent(host: HTMLElement, ev: CalendarEvent): void {
   }
 }
 
-/** Tags present on currently loaded events (CalDAV/demo), not the default palette. */
-function discoveredTags(): string[] {
+/** Tags present on currently loaded events (visible range). */
+function discoveredTagsFromEvents(): string[] {
   const names = new Set<string>()
   for (const ev of events) {
     for (const tag of ev.categories || []) {
@@ -1173,15 +1173,46 @@ function discoveredTags(): string[] {
       if (name) names.add(name)
     }
   }
+  return [...names]
+}
+
+/**
+ * All tags we should remember in the UI: current events plus anything the user
+ * already configured (colors / hide / suppress / order). Range sync must not
+ * make prefs look "reset" when a tag is only off-screen.
+ */
+function rememberedTags(): string[] {
+  const names = new Set<string>(discoveredTagsFromEvents())
+  for (const tag of settings?.tagOrder || []) {
+    const name = tag.trim()
+    if (name) names.add(name)
+  }
+  for (const tag of Object.keys(settings?.tagColors || {})) {
+    const name = tag.trim()
+    if (name) names.add(name)
+  }
+  for (const tag of settings?.hiddenTags || []) {
+    const name = tag.trim()
+    if (name) names.add(name)
+  }
+  for (const tag of settings?.suppressedTags || []) {
+    const name = tag.trim()
+    if (name) names.add(name)
+  }
   return [...names].sort((a, b) => {
     const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
     return diff !== 0 ? diff : a.localeCompare(b)
   })
 }
 
-function currentTagOrderList(): string[] {
+/** @deprecated name kept for call sites — now remembers prefs across views */
+function discoveredTags(): string[] {
+  return rememberedTags()
+}
+
+function orderedTagList(includeSuppressed: boolean): string[] {
   const suppressed = suppressedTagSet()
-  const known = discoveredTags().filter((tag) => !suppressed.has(tag))
+  const known = rememberedTags().filter((tag) => includeSuppressed || !suppressed.has(tag))
   const knownSet = new Set(known)
   const saved = settings?.tagOrder?.length ? settings.tagOrder : []
   const ordered = saved.filter((tag) => knownSet.has(tag))
@@ -1191,46 +1222,18 @@ function currentTagOrderList(): string[] {
   return ordered
 }
 
-/** Settings tag list: only tags present on loaded events (incl. suppressed). */
+function currentTagOrderList(): string[] {
+  return orderedTagList(false)
+}
+
+/** Settings tag list (includes suppressed so Show can be toggled). */
 function managedTagsForSettings(): string[] {
-  const known = discoveredTags()
-  const knownSet = new Set(known)
-  const saved = settings?.tagOrder?.length ? settings.tagOrder : []
-  const ordered = saved.filter((tag) => knownSet.has(tag))
-  for (const tag of known) {
-    if (!ordered.includes(tag)) ordered.push(tag)
-  }
-  return ordered
+  return orderedTagList(true)
 }
 
-function sameStringList(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i])
-}
-
-function sameStringMap(a: Record<string, string>, b: Record<string, string>): boolean {
-  const ak = Object.keys(a)
-  const bk = Object.keys(b)
-  if (ak.length !== bk.length) return false
-  return ak.every((k) => a[k] === b[k])
-}
-
-/**
- * Trim tag *order* entries that are gone from the current view's events.
- * Never delete tagColors / suppressed / hidden — with range-based loading,
- * "undiscovered" only means "not on this page", and wiping colors resets them.
- */
+/** No-op: range-based loading must never rewrite tag prefs from a partial view. */
 async function pruneTagSettingsToDiscovered(): Promise<void> {
-  if (!settings) return
-  const known = new Set(discoveredTags())
-  // Keep order for tags still visible; retain prefs for everything else.
-  const tagOrder = (settings.tagOrder || []).filter((tag) => known.has(tag))
-  for (const tag of known) {
-    if (!tagOrder.includes(tag)) tagOrder.push(tag)
-  }
-
-  if (sameStringList(tagOrder, settings.tagOrder || [])) return
-
-  settings = await api().saveSettings({ tagOrder })
+  return
 }
 
 let tagDragFrom: string | null = null
