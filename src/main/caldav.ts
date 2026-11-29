@@ -801,9 +801,49 @@ function isPreconditionFailed(err: unknown): boolean {
   return err instanceof Error && /\b412\b/.test(err.message)
 }
 
-/** Prefer the ETag from a just-fetched object; never Prefer a stale client copy. */
+function isTransientWriteError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  const msg = err.message.toLowerCase()
+  return (
+    isPreconditionFailed(err) ||
+    msg.includes('timed out') ||
+    msg.includes('could not load calendar object')
+  )
+}
+
+/** Quote ETags the way If-Match expects; drop empty placeholders. */
+function normalizeEtag(etag?: string): string | undefined {
+  if (!etag) return undefined
+  const t = etag.trim()
+  if (!t) return undefined
+  if (t === '*') return t
+  if (t.startsWith('W/"') || (t.startsWith('"') && t.endsWith('"'))) return t
+  return `"${t.replace(/"/g, '')}"`
+}
+
+/** Prefer a just-fetched ETag; never Prefer an empty placeholder over a real fallback. */
 function etagForWrite(fresh?: string, fallback?: string): string | undefined {
-  return fresh || fallback || undefined
+  return normalizeEtag(fresh) || normalizeEtag(fallback)
+}
+
+/**
+ * DavMail ETags are often stale in the local store. Try store → network refresh →
+ * force write without If-Match.
+ */
+async function withEtagConflictRetry<T>(
+  attempt: (preferNetwork: boolean, force: boolean) => Promise<T>
+): Promise<T> {
+  try {
+    return await attempt(false, false)
+  } catch (err) {
+    if (!isPreconditionFailed(err)) throw err
+    try {
+      return await attempt(true, false)
+    } catch (err2) {
+      if (!isTransientWriteError(err2)) throw err2
+      return await attempt(false, true)
+    }
+  }
 }
 
 function icsHasRecurrenceId(icsData: string): boolean {
@@ -1031,10 +1071,7 @@ export async function updateEvent(
     if (isRecurrenceInstance(event.uid) || event.href) {
       const href = event.href
       if (!href) throw new Error('Missing href for series update')
-      const putSeries = async (preferNetwork: boolean): Promise<{
-        result: CaldavWriteResult
-        data: string
-      }> => {
+      const { result, data } = await withEtagConflictRetry(async (preferNetwork, force) => {
         const raw = await loadObjectForWrite(client, calendarUrl, href, preferNetwork)
         const patched = patchMasterIcs(raw.data, {
           summary: event.summary,
@@ -1049,7 +1086,7 @@ export async function updateEvent(
           client.updateCalendarObject({
             calendarObject: {
               url: raw.url,
-              etag: etagForWrite(raw.etag, event.etag),
+              etag: force ? undefined : etagForWrite(raw.etag, event.etag),
               data: patched
             }
           }),
@@ -1057,36 +1094,24 @@ export async function updateEvent(
         )
         assertWriteOk(res, 'Update')
         return { result: writeResultFromResponse(res, raw.url), data: patched }
-      }
-      try {
-        const { result, data } = await putSeries(false)
-        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
-        bumpCacheAfterWrite(calendarUrl)
-        return result
-      } catch (err) {
-        if (!isPreconditionFailed(err)) throw err
-        const { result, data } = await putSeries(true)
-        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
-        bumpCacheAfterWrite(calendarUrl)
-        return result
-      }
+      })
+      await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
+      bumpCacheAfterWrite(calendarUrl)
+      return result
     }
 
     if (!event.href) {
       return createEvent(event)
     }
 
-    const putSimple = async (preferNetwork: boolean): Promise<{
-      result: CaldavWriteResult
-      data: string
-    }> => {
+    const { result, data } = await withEtagConflictRetry(async (preferNetwork, force) => {
       const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
       const iCalString = eventToIcs({ ...event, etag: etagForWrite(raw.etag, event.etag) })
       const res = await withTimeout(
         client.updateCalendarObject({
           calendarObject: {
             url: raw.url,
-            etag: etagForWrite(raw.etag, event.etag),
+            etag: force ? undefined : etagForWrite(raw.etag, event.etag),
             data: iCalString
           }
         }),
@@ -1094,31 +1119,10 @@ export async function updateEvent(
       )
       assertWriteOk(res, 'Update')
       return { result: writeResultFromResponse(res, raw.url), data: iCalString }
-    }
-    try {
-      const { result, data } = await putSimple(false)
-      await refreshStoredObjectAfterWrite(
-        client,
-        calendarUrl,
-        result.href,
-        data,
-        result.etag
-      )
-      bumpCacheAfterWrite(calendarUrl)
-      return result
-    } catch (err) {
-      if (!isPreconditionFailed(err)) throw err
-      const { result, data } = await putSimple(true)
-      await refreshStoredObjectAfterWrite(
-        client,
-        calendarUrl,
-        result.href,
-        data,
-        result.etag
-      )
-      bumpCacheAfterWrite(calendarUrl)
-      return result
-    }
+    })
+    await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
+    bumpCacheAfterWrite(calendarUrl)
+    return result
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -1147,13 +1151,13 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       : joinCalendarHref(calendarUrl, filename)
 
     if (event.href && (event.isException || /exception|RECURRENCE-ID/i.test(event.href))) {
-      const putException = async (preferNetwork: boolean): Promise<CaldavWriteResult> => {
+      const result = await withEtagConflictRetry(async (preferNetwork, force) => {
         const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
         const res = await withTimeout(
           client.updateCalendarObject({
             calendarObject: {
               url: raw.url,
-              etag: etagForWrite(raw.etag, event.etag),
+              etag: force ? undefined : etagForWrite(raw.etag, event.etag),
               data: iCalString
             }
           }),
@@ -1161,31 +1165,16 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
         )
         assertWriteOk(res, 'Update occurrence')
         return writeResultFromResponse(res, raw.url)
-      }
-      try {
-        const result = await putException(false)
-        await refreshStoredObjectAfterWrite(
-          client,
-          calendarUrl,
-          result.href,
-          iCalString,
-          result.etag
-        )
-        bumpCacheAfterWrite(calendarUrl)
-        return result
-      } catch (err) {
-        if (!isPreconditionFailed(err)) throw err
-        const result = await putException(true)
-        await refreshStoredObjectAfterWrite(
-          client,
-          calendarUrl,
-          result.href,
-          iCalString,
-          result.etag
-        )
-        bumpCacheAfterWrite(calendarUrl)
-        return result
-      }
+      })
+      await refreshStoredObjectAfterWrite(
+        client,
+        calendarUrl,
+        result.href,
+        iCalString,
+        result.etag
+      )
+      bumpCacheAfterWrite(calendarUrl)
+      return result
     }
 
     const res = await withTimeout(
@@ -1271,19 +1260,24 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
   try {
     const client = await createClient(settings)
 
-    const applyOnce = async (preferNetwork: boolean): Promise<{
+    const applyOnce = async (
+      preferNetwork: boolean,
+      /** When true, omit If-Match so a stale local ETag cannot block the write. */
+      force = false
+    ): Promise<{
       result: CaldavWriteResult
       deleted: boolean
       patchedData?: string
     }> => {
       const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
+      const etag = force ? undefined : etagForWrite(raw.etag, event.etag)
       // Standalone exception object: delete that resource instead of EXDATE on it.
       if (event.isException || icsHasRecurrenceId(raw.data)) {
         const res = await withTimeout(
           client.deleteCalendarObject({
             calendarObject: {
               url: raw.url,
-              etag: etagForWrite(raw.etag, event.etag)
+              etag
             }
           }),
           'Delete occurrence'
@@ -1300,7 +1294,7 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
         client.updateCalendarObject({
           calendarObject: {
             url: raw.url,
-            etag: etagForWrite(raw.etag, event.etag),
+            etag,
             data: patched
           }
         }),
@@ -1326,7 +1320,7 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
         // Write the patched ICS straight to the store — skip a follow-up REPORT.
         upsertStoredObject({
           href: outcome.result.href,
-          etag: outcome.result.etag,
+          etag: normalizeEtag(outcome.result.etag),
           data: outcome.patchedData,
           calendarUrl
         })
@@ -1335,16 +1329,11 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
       bumpCacheAfterWrite(calendarUrl)
     }
 
-    try {
-      const outcome = await applyOnce(false)
-      commitLocal(outcome)
-      return outcome.result
-    } catch (err) {
-      if (!isPreconditionFailed(err)) throw err
-      const outcome = await applyOnce(true)
-      commitLocal(outcome)
-      return outcome.result
-    }
+    const outcome = await withEtagConflictRetry((preferNetwork, force) =>
+      applyOnce(preferNetwork, force)
+    )
+    commitLocal(outcome)
+    return outcome.result
   } catch (err) {
     throw formatAuthError(err)
   }
