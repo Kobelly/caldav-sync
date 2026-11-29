@@ -23,9 +23,12 @@ https://github.com/Kobelly/caldav-sync
 
 The installer downloads the newest release AppImage and will offer updates when a newer GitHub Release appears.
 
-### Local file (no automatic GitHub updates)
+### Local file
 
-You can drag a downloaded `.AppImage` onto the AppImage page. That copies it to `~/Applications` and adds a menu entry, but **CachyOS Package Installer will not watch GitHub for newer releases** unless the app was added with **From GitHub…**.
+You can drag a downloaded `.AppImage` onto the AppImage page. That copies it to `~/Applications` and adds a menu entry.
+
+- **CachyOS Package Installer** only watches GitHub for newer releases when the app was added with **From GitHub…**.
+- Drag-installed builds can still update via **Settings → Updates** in the app (uses GitHub Releases + `latest-linux.yml`).
 
 Release assets: [github.com/Kobelly/caldav-sync/releases](https://github.com/Kobelly/caldav-sync/releases)
 
