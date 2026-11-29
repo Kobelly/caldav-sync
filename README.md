@@ -23,11 +23,13 @@ https://github.com/Kobelly/caldav-sync
 
 The installer downloads the newest release AppImage and will offer updates when a newer GitHub Release appears.
 
-### Local file
+### Local file (no automatic GitHub updates)
 
-You can also drag a downloaded `.AppImage` onto the AppImage page. That installs to `~/Applications`, but **update checks need the GitHub project link** (use “From GitHub…” above for tracked updates).
+You can drag a downloaded `.AppImage` onto the AppImage page. That copies it to `~/Applications` and adds a menu entry, but **CachyOS Package Installer will not watch GitHub for newer releases** unless the app was added with **From GitHub…**.
 
 Release assets: [github.com/Kobelly/caldav-sync/releases](https://github.com/Kobelly/caldav-sync/releases)
+
+Publish from a clean tree: `npm run publish:github`
 
 ## Sync notes
 
@@ -57,9 +59,10 @@ npm run dev
 | `npm run dev` | Dev mode with Vite HMR |
 | `npm run build` | Production build + Linux AppImage |
 | `npm run release` | Typecheck + AppImage build |
+| `npm run publish:github` | Build AppImage and publish GitHub Release |
 | `npm start` | Preview the production renderer build |
 
-AppImage output lands in `release/` as `caldav-sync-<version>-x64.AppImage`.
+AppImage output lands in `release/` as `caldav-sync-<version>-x86_64.AppImage`.
 
 ## CalDAV URL examples
 

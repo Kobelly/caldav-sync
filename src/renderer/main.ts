@@ -19,6 +19,15 @@ import { eventToIcs, eventsToIcs, isRecurrenceInstance } from '../shared/ics-exp
 
 const MAX_VISIBLE_EVENTS = 3
 const CAL_COLORS = ['#60a5fa', '#f472b6', '#34d399', '#a78bfa', '#fb923c']
+const TAG_COLOR_PRESETS = [
+  ...CAL_COLORS,
+  '#f87171',
+  '#fbbf24',
+  '#2dd4bf',
+  '#818cf8',
+  '#e879f9',
+  ...Object.values(DEFAULT_TAG_COLORS)
+]
 const BROWSER_STORE_KEY = 'caldav-client-browser-settings'
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
 const AUTO_REFRESH_MS = 5 * 60 * 1000
@@ -196,6 +205,9 @@ const miniGrid = document.getElementById('mini-grid') as HTMLDivElement
 const miniMonthLabel = document.getElementById('mini-month-label') as HTMLDivElement
 const calList = document.getElementById('cal-list') as HTMLDivElement
 const tagList = document.getElementById('tag-list') as HTMLDivElement
+const tagColorPicker = document.getElementById('tag-color-picker') as HTMLElement
+const tagColorPresets = document.getElementById('tag-color-presets') as HTMLDivElement
+const tagColorHex = document.getElementById('tag-color-hex') as HTMLInputElement
 const errorBanner = document.getElementById('error-banner') as HTMLDivElement
 const syncStatus = document.getElementById('sync-status') as HTMLElement
 const syncStatusText = document.getElementById('sync-status-text') as HTMLElement
@@ -296,6 +308,9 @@ let detailEventUid: string | null = null
 let detailIsNew = false
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
 let dragMoved = false
+/** In-app tag color popover target (native `<input type=color>` cancels on Linux focus loss). */
+let colorPickerTag: string | null = null
+let colorPickerAnchor: HTMLElement | null = null
 type AppPromptAction = {
   id: string
   label: string
@@ -692,6 +707,7 @@ function openSettings(sectionId = 'settings-appearance'): void {
 }
 
 function closeSettings(): void {
+  closeTagColorPicker()
   appRoot.classList.remove('settings-open')
   settingsPage.classList.add('hidden')
   settingsPage.setAttribute('hidden', '')
@@ -1079,16 +1095,16 @@ function renderSidebarTags(): void {
       void toggleTagVisibility(tag, check.checked)
     })
 
-    const color = document.createElement('input')
-    color.type = 'color'
+    const color = document.createElement('button')
+    color.type = 'button'
+    color.className = 'tag-color-btn'
     color.dataset.tag = tag
-    color.value = colors[tag] || CAL_COLORS[0]
+    color.style.background = colors[tag] || CAL_COLORS[0]
     color.title = `Color for ${tag}`
-    color.addEventListener('input', () => {
-      previewTagColor(tag, color.value)
-    })
-    color.addEventListener('change', () => {
-      void commitTagColor(tag, color.value)
+    color.setAttribute('aria-label', `Color for ${tag}`)
+    color.addEventListener('click', (e) => {
+      e.stopPropagation()
+      openTagColorPicker(tag, color)
     })
 
     const name = document.createElement('span')
@@ -1150,26 +1166,118 @@ async function toggleTagVisibility(tag: string, visible: boolean): Promise<void>
   renderCalendar()
 }
 
-/** Live preview while the native color picker is open — never rebuild tag rows. */
+function normalizeHexColor(raw: string): string | null {
+  const value = raw.trim()
+  const short = value.match(/^#([0-9a-fA-F]{3})$/)
+  if (short) {
+    const [r, g, b] = short[1].split('')
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase()
+  }
+  const full = value.match(/^#([0-9a-fA-F]{6})$/)
+  return full ? `#${full[1].toLowerCase()}` : null
+}
+
+function uniqueColorPresets(): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const c of TAG_COLOR_PRESETS) {
+    const hex = normalizeHexColor(c)
+    if (!hex || seen.has(hex)) continue
+    seen.add(hex)
+    out.push(hex)
+  }
+  return out
+}
+
+function syncTagColorButtons(tag: string, color: string): void {
+  for (const el of document.querySelectorAll<HTMLElement>('.tag-color-btn[data-tag]')) {
+    if (el.dataset.tag !== tag) continue
+    el.style.background = color
+  }
+}
+
+/** Live preview while the in-app color picker is open — never rebuild tag rows. */
 function previewTagColor(tag: string, color: string): void {
   if (!settings) return
+  const hex = normalizeHexColor(color)
+  if (!hex) return
   settings = {
     ...settings,
-    tagColors: { ...(settings.tagColors || {}), [tag]: color }
+    tagColors: { ...(settings.tagColors || {}), [tag]: hex }
   }
-  for (const el of document.querySelectorAll<HTMLInputElement>('input[type="color"][data-tag]')) {
-    if (el.dataset.tag !== tag) continue
-    if (el.value.toLowerCase() !== color.toLowerCase()) el.value = color
+  syncTagColorButtons(tag, hex)
+  if (colorPickerTag === tag && tagColorHex.value.toLowerCase() !== hex) {
+    tagColorHex.value = hex
+  }
+  for (const btn of tagColorPresets.querySelectorAll<HTMLButtonElement>('.tag-color-swatch')) {
+    btn.classList.toggle('active', btn.dataset.color?.toLowerCase() === hex)
   }
   preserveRangeScroll = true
   renderCalendarViews()
 }
 
 async function commitTagColor(tag: string, color: string): Promise<void> {
-  previewTagColor(tag, color)
+  const hex = normalizeHexColor(color)
+  if (!hex) return
+  previewTagColor(tag, hex)
   settings = await api().saveSettings({
-    tagColors: { ...(settings?.tagColors || {}), [tag]: color }
+    tagColors: { ...(settings?.tagColors || {}), [tag]: hex }
   })
+}
+
+function closeTagColorPicker(): void {
+  colorPickerTag = null
+  colorPickerAnchor = null
+  tagColorPicker.classList.add('hidden')
+  tagColorPicker.setAttribute('hidden', '')
+  tagColorPicker.setAttribute('aria-hidden', 'true')
+}
+
+function positionTagColorPicker(anchor: HTMLElement): void {
+  const rect = anchor.getBoundingClientRect()
+  const pad = 8
+  const width = tagColorPicker.offsetWidth || 220
+  const height = tagColorPicker.offsetHeight || 160
+  let left = rect.left
+  let top = rect.bottom + 6
+  if (left + width > window.innerWidth - pad) left = window.innerWidth - width - pad
+  if (left < pad) left = pad
+  if (top + height > window.innerHeight - pad) top = Math.max(pad, rect.top - height - 6)
+  tagColorPicker.style.left = `${Math.round(left)}px`
+  tagColorPicker.style.top = `${Math.round(top)}px`
+}
+
+function renderTagColorPresets(active: string): void {
+  tagColorPresets.innerHTML = ''
+  for (const color of uniqueColorPresets()) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'tag-color-swatch'
+    btn.dataset.color = color
+    btn.style.background = color
+    btn.title = color
+    btn.setAttribute('aria-label', `Use ${color}`)
+    if (color === active) btn.classList.add('active')
+    btn.addEventListener('click', () => {
+      if (!colorPickerTag) return
+      void commitTagColor(colorPickerTag, color).then(() => closeTagColorPicker())
+    })
+    tagColorPresets.appendChild(btn)
+  }
+}
+
+function openTagColorPicker(tag: string, anchor: HTMLElement): void {
+  const current = normalizeHexColor(colorForTag(tag)) || CAL_COLORS[0]
+  colorPickerTag = tag
+  colorPickerAnchor = anchor
+  tagColorHex.value = current
+  renderTagColorPresets(current)
+  tagColorPicker.classList.remove('hidden')
+  tagColorPicker.removeAttribute('hidden')
+  tagColorPicker.setAttribute('aria-hidden', 'false')
+  positionTagColorPicker(anchor)
+  tagColorHex.focus()
+  tagColorHex.select()
 }
 
 async function toggleTagSuppressed(tag: string, showInUi: boolean): Promise<void> {
@@ -1212,16 +1320,16 @@ function renderSettingsTags(): void {
     row.className = 'settings-tag-item'
     if (suppressed.has(tag)) row.classList.add('is-suppressed')
 
-    const color = document.createElement('input')
-    color.type = 'color'
+    const color = document.createElement('button')
+    color.type = 'button'
+    color.className = 'tag-color-btn'
     color.dataset.tag = tag
-    color.value = colors[tag] || CAL_COLORS[0]
+    color.style.background = colors[tag] || CAL_COLORS[0]
     color.title = `Color for ${tag}`
-    color.addEventListener('input', () => {
-      previewTagColor(tag, color.value)
-    })
-    color.addEventListener('change', () => {
-      void commitTagColor(tag, color.value)
+    color.setAttribute('aria-label', `Color for ${tag}`)
+    color.addEventListener('click', (e) => {
+      e.stopPropagation()
+      openTagColorPicker(tag, color)
     })
 
     const name = document.createElement('span')
@@ -1626,6 +1734,7 @@ function canAutoRefresh(): boolean {
   if (calendarSyncing) return false
   if (appRoot.classList.contains('settings-open')) return false
   if (activeDrag) return false
+  if (colorPickerTag) return false
   if (!eventContextMenu.classList.contains('hidden')) return false
   if (!appPrompt.classList.contains('hidden')) return false
   if (!eventDetail.classList.contains('hidden')) return false
@@ -3150,10 +3259,27 @@ function bindUi(): void {
     }
   })
 
+  tagColorHex.addEventListener('input', () => {
+    if (!colorPickerTag) return
+    const hex = normalizeHexColor(tagColorHex.value)
+    if (hex) previewTagColor(colorPickerTag, hex)
+  })
+  tagColorHex.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !colorPickerTag) return
+    e.preventDefault()
+    const hex = normalizeHexColor(tagColorHex.value)
+    if (!hex) return
+    void commitTagColor(colorPickerTag, hex).then(() => closeTagColorPicker())
+  })
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!appPrompt.classList.contains('hidden')) {
         closeAppPrompt(null)
+        return
+      }
+      if (colorPickerTag) {
+        closeTagColorPicker()
         return
       }
       if (!eventContextMenu.classList.contains('hidden')) {
@@ -3201,14 +3327,21 @@ function bindUi(): void {
   })
 
   document.addEventListener('pointerdown', (e) => {
+    const target = e.target as Node
+    if (colorPickerTag) {
+      if (!tagColorPicker.contains(target) && !colorPickerAnchor?.contains(target)) {
+        closeTagColorPicker()
+      }
+    }
     if (eventContextMenu.classList.contains('hidden')) return
-    if (eventContextMenu.contains(e.target as Node)) return
+    if (eventContextMenu.contains(target)) return
     closeEventContextMenu()
   })
 
   window.addEventListener('resize', () => {
     if (viewMode !== 'month') syncTimeViewScrollbarGutter()
     if (!eventContextMenu.classList.contains('hidden')) closeEventContextMenu()
+    if (colorPickerTag && colorPickerAnchor) positionTagColorPicker(colorPickerAnchor)
   })
 
   window.addEventListener('focus', () => {

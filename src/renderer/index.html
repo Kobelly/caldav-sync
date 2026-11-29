@@ -7,7 +7,7 @@
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CalDAV Client</title>
+    <title>CalDAV Sync</title>
     <link rel="stylesheet" href="./vendor/fontawesome/css/fontawesome.min.css" />
     <link rel="stylesheet" href="./vendor/fontawesome/css/solid.min.css" />
     <link rel="stylesheet" href="./vendor/fontawesome/css/regular.min.css" />
@@ -282,6 +282,21 @@
           </div>
         </div>
       </section>
+
+      <div
+        id="tag-color-picker"
+        class="tag-color-picker hidden"
+        role="dialog"
+        aria-label="Tag color"
+        aria-hidden="true"
+        hidden
+      >
+        <div class="tag-color-picker-presets" id="tag-color-presets"></div>
+        <label class="tag-color-picker-hex">
+          <span>Hex</span>
+          <input id="tag-color-hex" type="text" maxlength="7" spellcheck="false" autocomplete="off" />
+        </label>
+      </div>
 
       <div
         id="event-context-menu"

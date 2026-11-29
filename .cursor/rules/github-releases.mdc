@@ -6,7 +6,13 @@ alwaysApply: true
 # GitHub releases (Kobelly/caldav-sync)
 
 Remote: `https://github.com/Kobelly/caldav-sync`  
-CachyOS Package Installer tracks **GitHub Releases** AppImage assets (via “From GitHub…” or a linked project). Dragging a lone `.AppImage` only installs locally — updates require the GitHub project link.
+CachyOS Package Installer tracks **GitHub Releases** AppImage assets.
+
+## CachyOS install / updates
+
+- **Updates that work:** AppImage → **From GitHub…** → `https://github.com/Kobelly/caldav-sync`
+- **Drag-and-drop** of a `.AppImage` installs to `~/Applications`, but Package Installer **does not** attach a GitHub source from the file alone. Prefer **From GitHub…** whenever the user cares about update checks.
+- Keep a single clear Linux asset name: `caldav-sync-<version>-x86_64.AppImage` (+ `.sha256`).
 
 ## When to publish
 
@@ -14,7 +20,7 @@ Ship a release after a **user-visible milestone**, not every commit:
 
 - First publish / installable AppImage
 - Sync, CRUD, recurrence, or UX behavior users rely on
-- Packaging fixes (icon, menu, updater discovery)
+- Packaging / icon / menu / installer discovery fixes
 - Version bumps the user asked for
 
 Skip for WIP, refactors-only, or untested breakage.
@@ -22,13 +28,12 @@ Skip for WIP, refactors-only, or untested breakage.
 ## How to publish
 
 1. Bump `version` in `package.json` (semver).
-2. `npm run typecheck` and `npm run build` (AppImage → `release/`).
-3. Commit + push `main` to `github` (`Kobelly/caldav-sync`).
-4. Create a GitHub Release with tag `vX.Y.Z` and attach the `.AppImage` (and checksum if easy).
-5. Prefer a stable, glob-friendly artifact name (`caldav-sync-*-x86_64.AppImage`).
+2. Commit + push `main` to `github` (`Kobelly/caldav-sync`).
+3. Run `npm run publish:github` (typecheck, AppImage build, `gh release create/upload`).
+4. Do not force-push release tags.
 
-Use `gh release create` when the CLI is available. Do not force-push release tags.
+If only uploading an already-built artifact: `npm run publish:github -- --skip-build`.
 
-## CachyOS note
+## README
 
-Users should add the app with **From GitHub…** → `https://github.com/Kobelly/caldav-sync` so newer releases show as updates. Document that path in the README when release flow changes.
+Keep the CachyOS “From GitHub…” instructions accurate whenever the release flow changes.
