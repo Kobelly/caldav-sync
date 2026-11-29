@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron'
 import type {
   AppUpdateInfo,
   CalendarEvent,
+  CalendarEventsResult,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
@@ -24,8 +25,14 @@ const api = {
   listCalendars: (): Promise<CalendarInfo[]> => ipcRenderer.invoke('caldav:listCalendars'),
   testConnection: (): Promise<{ ok: true; calendars: CalendarInfo[] }> =>
     ipcRenderer.invoke('caldav:testConnection'),
-  syncCalendarEvents: (forceRefresh = false): Promise<CalendarSyncResult> =>
-    ipcRenderer.invoke('caldav:syncCalendarEvents', forceRefresh),
+  getCalendarEvents: (rangeStart: string, rangeEnd: string): Promise<CalendarEventsResult> =>
+    ipcRenderer.invoke('caldav:getCalendarEvents', rangeStart, rangeEnd),
+  syncCalendarEvents: (
+    forceRefresh = false,
+    rangeStart?: string,
+    rangeEnd?: string
+  ): Promise<CalendarSyncResult> =>
+    ipcRenderer.invoke('caldav:syncCalendarEvents', forceRefresh, rangeStart, rangeEnd),
   createEvent: (event: CalendarEvent): Promise<CaldavWriteResult> =>
     ipcRenderer.invoke('caldav:createEvent', event),
   updateEvent: (

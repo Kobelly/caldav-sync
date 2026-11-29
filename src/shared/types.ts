@@ -108,13 +108,25 @@ export interface CaldavWriteResult {
 
 export type RecurrenceEditScope = 'this' | 'all'
 
-/** Result of a calendar sync, possibly served from disk cache. */
-export interface CalendarSyncResult {
+/** Events expanded locally for a visible range. */
+export interface CalendarEventsResult {
   events: CalendarEvent[]
-  fromCache: boolean
-  fetchedAt: number
   rangeStart: string
   rangeEnd: string
+  fromStore: boolean
+  lastSyncAt: number | null
+}
+
+/** Result of a background / manual calendar sync (no full event dump). */
+export interface CalendarSyncResult {
+  updated: boolean
+  fetchedAt: number
+  objectCount: number
+  /** @deprecated Prefer getCalendarEvents; kept for older callers during transition */
+  events?: CalendarEvent[]
+  fromCache?: boolean
+  rangeStart?: string
+  rangeEnd?: string
 }
 
 /** @deprecated Use CalendarSyncResult */

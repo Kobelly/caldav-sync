@@ -1,6 +1,7 @@
 import type {
   AppUpdateInfo,
   CalendarEvent,
+  CalendarEventsResult,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
@@ -21,7 +22,12 @@ export interface CaldavApi {
   saveSettings: (partial: Partial<CaldavSettings>) => Promise<CaldavSettings>
   listCalendars: () => Promise<CalendarInfo[]>
   testConnection: () => Promise<{ ok: true; calendars: CalendarInfo[] }>
-  syncCalendarEvents: (forceRefresh?: boolean) => Promise<CalendarSyncResult>
+  getCalendarEvents: (rangeStart: string, rangeEnd: string) => Promise<CalendarEventsResult>
+  syncCalendarEvents: (
+    forceRefresh?: boolean,
+    rangeStart?: string,
+    rangeEnd?: string
+  ) => Promise<CalendarSyncResult>
   createEvent: (event: CalendarEvent) => Promise<CaldavWriteResult>
   updateEvent: (
     event: CalendarEvent,

@@ -1,6 +1,7 @@
 import type {
   AppUpdateInfo,
   CalendarEvent,
+  CalendarEventsResult,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
@@ -177,18 +178,21 @@ function api() {
     async testConnection(): Promise<{ ok: true; calendars: CalendarInfo[] }> {
       throw new Error('CalDAV needs the Electron app — browser mode is UI-only.')
     },
-    async syncCalendarEvents(_forceRefresh = false): Promise<CalendarSyncResult> {
-      const start = new Date()
-      start.setFullYear(start.getFullYear() - 1, start.getMonth(), 1)
-      const end = new Date()
-      end.setFullYear(end.getFullYear() + 2, end.getMonth() + 1, 1)
+    async getCalendarEvents(rangeStart: string, rangeEnd: string): Promise<CalendarEventsResult> {
       return {
         events: [],
-        fromCache: false,
-        fetchedAt: Date.now(),
-        rangeStart: start.toISOString(),
-        rangeEnd: end.toISOString()
+        rangeStart,
+        rangeEnd,
+        fromStore: false,
+        lastSyncAt: null
       }
+    },
+    async syncCalendarEvents(
+      _forceRefresh = false,
+      _rangeStart?: string,
+      _rangeEnd?: string
+    ): Promise<CalendarSyncResult> {
+      return { updated: false, fetchedAt: Date.now(), objectCount: 0 }
     },
     async createEvent(event: CalendarEvent): Promise<CaldavWriteResult> {
       return { href: `local://${event.uid}.ics`, etag: `"local-${Date.now()}"` }
@@ -678,6 +682,9 @@ async function pumpWriteQueue(): Promise<void> {
         clearDirty(job.uid)
       }
       setError(null)
+      // Object store was patched in main — refresh visible range without a full sync.
+      preserveRangeScroll = true
+      await hydrateEventsFromStore()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       if (job.type === 'delete') {
@@ -2421,8 +2428,7 @@ function setupAutoRefresh(): void {
   if (autoRefreshTimer) clearInterval(autoRefreshTimer)
   autoRefreshTimer = setInterval(() => {
     if (!canAutoRefresh()) return
-    // Soft refresh: main returns disk cache when fresh, otherwise revalidates.
-    void loadEvents(false)
+    void syncInBackground(false)
   }, AUTO_REFRESH_MS)
 }
 
@@ -3161,67 +3167,107 @@ function renderCalendar(): void {
   renderCalendarViews()
 }
 
-async function loadEvents(forceRefresh = false): Promise<void> {
-  // Navigation uses in-memory calendar; only sync when forced, missing, or stale.
-  if (
-    calendarLoaded &&
-    !forceRefresh &&
-    Date.now() - lastSyncedAt < AUTO_REFRESH_MS
-  ) {
-    renderCalendar()
-    return
-  }
-
-  if (syncInFlight) {
-    await syncInFlight
-    if (!forceRefresh) {
-      renderCalendar()
-      return
+function visibleQueryRange(): { start: Date; end: Date } {
+  const days = daysForCurrentView()
+  if (days.length === 0) {
+    const a = viewAnchor()
+    return {
+      start: new Date(a.getFullYear(), a.getMonth(), a.getDate()),
+      end: new Date(a.getFullYear(), a.getMonth(), a.getDate() + 1)
     }
   }
+  const first = days[0]
+  const last = days[days.length - 1]
+  // Small buffer so week edges / all-day spanning stay covered.
+  return {
+    start: new Date(first.getFullYear(), first.getMonth(), first.getDate() - 1),
+    end: new Date(last.getFullYear(), last.getMonth(), last.getDate() + 2)
+  }
+}
 
+async function hydrateEventsFromStore(): Promise<void> {
+  const { start, end } = visibleQueryRange()
+  const result = await api().getCalendarEvents(start.toISOString(), end.toISOString())
+  events = mergeRemoteWithDirty(result.events)
+  calendarLoaded = true
+  if (result.lastSyncAt && result.lastSyncAt > 0) lastSyncedAt = result.lastSyncAt
+  await pruneTagSettingsToDiscovered()
+  renderCalendar()
+}
+
+async function syncInBackground(forceRefresh = false): Promise<void> {
+  if (syncInFlight) {
+    await syncInFlight
+    if (!forceRefresh) return
+  }
+
+  const { start, end } = visibleQueryRange()
   calendarSyncing = true
   updateSyncIndicator()
   setError(null)
 
   syncInFlight = (async () => {
-    let revalidateFromCache = false
     try {
-      const result = await api().syncCalendarEvents(forceRefresh)
-      events = mergeRemoteWithDirty(result.events)
-      calendarLoaded = true
-      lastSyncedAt = result.fetchedAt > 0 ? result.fetchedAt : Date.now()
-      await pruneTagSettingsToDiscovered()
-      renderCalendar()
-      revalidateFromCache =
-        !forceRefresh &&
-        result.fromCache &&
-        (result.fetchedAt <= 0 || Date.now() - result.fetchedAt >= AUTO_REFRESH_MS)
+      const result = await api().syncCalendarEvents(
+        forceRefresh,
+        start.toISOString(),
+        end.toISOString()
+      )
+      lastSyncedAt = result.fetchedAt || Date.now()
+      await hydrateEventsFromStore()
+      if (result.updated) setStatus('Calendar updated')
     } catch (err) {
-      if (!calendarLoaded && dirtyUids.size === 0) events = []
-      renderCalendar()
+      if (!calendarLoaded && dirtyUids.size === 0) {
+        events = []
+        renderCalendar()
+      }
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       calendarSyncing = false
       syncInFlight = null
       updateSyncIndicator()
     }
-    if (revalidateFromCache) void loadEvents(true)
   })()
 
   await syncInFlight
 }
 
-/** Soft sync when navigating — never blocks UI; no-op if fresh. */
-function ensureCalendarReady(): void {
-  renderCalendar()
-  if (!calendarLoaded) {
-    void loadEvents(false)
+async function loadEvents(forceRefresh = false): Promise<void> {
+  // Always paint from local store first (instant when present).
+  try {
+    await hydrateEventsFromStore()
+  } catch {
+    // ignore — sync below may still populate
+  }
+
+  if (
+    calendarLoaded &&
+    !forceRefresh &&
+    Date.now() - lastSyncedAt < AUTO_REFRESH_MS &&
+    lastSyncedAt > 0
+  ) {
     return
   }
-  if (Date.now() - lastSyncedAt >= AUTO_REFRESH_MS && canAutoRefresh()) {
-    void loadEvents(false)
-  }
+
+  await syncInBackground(forceRefresh)
+}
+
+/** Soft sync when navigating — re-query local range; background sync if stale. */
+function ensureCalendarReady(): void {
+  void (async () => {
+    try {
+      await hydrateEventsFromStore()
+    } catch {
+      renderCalendar()
+    }
+    if (!calendarLoaded) {
+      void syncInBackground(false)
+      return
+    }
+    if (Date.now() - lastSyncedAt >= AUTO_REFRESH_MS && canAutoRefresh()) {
+      void syncInBackground(false)
+    }
+  })()
 }
 
 async function onTestConnection(): Promise<void> {
@@ -3541,7 +3587,7 @@ function bindUi(): void {
   window.addEventListener('focus', () => {
     if (!canAutoRefresh()) return
     if (Date.now() - lastSyncedAt < AUTO_REFRESH_MS) return
-    void loadEvents(false)
+    void syncInBackground(false)
   })
 
   rangeScroll.addEventListener(

@@ -2,6 +2,7 @@ import { createDAVClient, DAVCalendar } from 'tsdav'
 import ICAL from 'ical.js'
 import type {
   CalendarEvent,
+  CalendarEventsResult,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
@@ -16,13 +17,27 @@ import {
   isRecurrenceInstance
 } from '../shared/ics-export'
 import {
+  clearEventCache,
   eventCacheFingerprint,
   getCachedCalendar,
   getSettings,
-  hasCredentials,
-  invalidateEventCache,
-  setCachedCalendar
+  hasCredentials
 } from './store'
+import {
+  ensureObjectStoreFingerprint,
+  getCalendarSyncMeta,
+  listStoredObjects,
+  markCalendarsStale,
+  objectStoreHasData,
+  persistObjectStoreNow,
+  removeStoredObject,
+  removeStoredObjects,
+  replaceCalendarObjects,
+  setCalendarSyncMeta,
+  upsertStoredObject,
+  upsertStoredObjects,
+  type StoredCalendarObject
+} from './object-store'
 
 export type { CalendarEvent, CalendarInfo }
 
@@ -93,11 +108,41 @@ export async function listCalendars(): Promise<CalendarInfo[]> {
   }
 }
 
-/** Wide window: 1 year back through 2 years ahead (covers navigation without refetch). */
+/** Fallback seed window when the object store is empty (no server-side expand). */
 function defaultSyncWindow(now = new Date()): { start: Date; end: Date } {
   const start = new Date(Date.UTC(now.getUTCFullYear() - 1, now.getUTCMonth(), 1))
   const end = new Date(Date.UTC(now.getUTCFullYear() + 2, now.getUTCMonth() + 1, 1))
   return { start, end }
+}
+
+/** Visible range ± 2 months for incremental windowed fetches. */
+export function viewportSyncWindow(
+  rangeStart?: string | Date,
+  rangeEnd?: string | Date,
+  now = new Date()
+): { start: Date; end: Date } {
+  const baseStart = rangeStart ? new Date(rangeStart) : now
+  const baseEnd = rangeEnd ? new Date(rangeEnd) : now
+  const start = new Date(
+    Date.UTC(baseStart.getUTCFullYear(), baseStart.getUTCMonth() - 2, 1)
+  )
+  const end = new Date(Date.UTC(baseEnd.getUTCFullYear(), baseEnd.getUTCMonth() + 3, 1))
+  return { start, end }
+}
+
+function enabledCalendarUrls(settings: CaldavSettings = getSettings()): string[] {
+  if (settings.enabledCalendarUrls.length > 0) return settings.enabledCalendarUrls
+  return settings.calendarUrl ? [settings.calendarUrl] : []
+}
+
+function latestSyncAt(urls: string[]): number | null {
+  let latest: number | null = null
+  for (const url of urls) {
+    const meta = getCalendarSyncMeta(url)
+    if (!meta?.lastSyncAt) continue
+    latest = latest == null ? meta.lastSyncAt : Math.max(latest, meta.lastSyncAt)
+  }
+  return latest
 }
 
 function registerTimezones(comp: ICAL.Component): void {
@@ -379,101 +424,300 @@ function eventOverlapsRange(event: CalendarEvent, rangeStart: Date, rangeEnd: Da
   return start < rangeEnd && end > rangeStart
 }
 
-async function fetchCalendarRange(
+function expandStoredObjects(
+  objects: StoredCalendarObject[],
+  start: Date,
+  end: Date
+): CalendarEvent[] {
+  const events: CalendarEvent[] = []
+  for (const obj of objects) {
+    if (!obj.data) continue
+    events.push(
+      ...expandVevent(obj.data, start, end, {
+        href: obj.href,
+        etag: obj.etag,
+        calendarUrl: obj.calendarUrl
+      })
+    )
+  }
+  return mergeCalendarEvents(events)
+}
+
+/** Local-only: expand stored ICS objects for a visible range. */
+export function getCalendarEvents(
+  rangeStart: string | Date,
+  rangeEnd: string | Date
+): CalendarEventsResult {
+  const settings = getSettings()
+  const start = new Date(rangeStart)
+  const end = new Date(rangeEnd)
+  const urls = enabledCalendarUrls(settings)
+  const fingerprint = eventCacheFingerprint(settings)
+  ensureObjectStoreFingerprint(fingerprint)
+
+  if (urls.length === 0 || !hasCredentials(settings)) {
+    return {
+      events: [],
+      rangeStart: start.toISOString(),
+      rangeEnd: end.toISOString(),
+      fromStore: false,
+      lastSyncAt: null
+    }
+  }
+
+  if (objectStoreHasData()) {
+    const objects = listStoredObjects(urls)
+    return {
+      events: expandStoredObjects(objects, start, end),
+      rangeStart: start.toISOString(),
+      rangeEnd: end.toISOString(),
+      fromStore: true,
+      lastSyncAt: latestSyncAt(urls)
+    }
+  }
+
+  // Temporary: paint from legacy expanded cache until first object sync.
+  const legacy = getCachedCalendar(fingerprint)
+  if (legacy) {
+    const events = legacy.events.filter((ev) => eventOverlapsRange(ev, start, end))
+    return {
+      events,
+      rangeStart: start.toISOString(),
+      rangeEnd: end.toISOString(),
+      fromStore: true,
+      lastSyncAt: legacy.fetchedAt > 0 ? legacy.fetchedAt : null
+    }
+  }
+
+  return {
+    events: [],
+    rangeStart: start.toISOString(),
+    rangeEnd: end.toISOString(),
+    fromStore: false,
+    lastSyncAt: null
+  }
+}
+
+async function fetchRawObjectsInRange(
   client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
   start: Date,
   end: Date
-): Promise<CalendarEvent[]> {
+): Promise<StoredCalendarObject[]> {
   const objects = await client.fetchCalendarObjects({
     calendar: { url: calendarUrl },
     timeRange: {
-      // tsdav validates ISO-8601 then converts to CalDAV DATE-TIME itself
       start: start.toISOString(),
       end: end.toISOString()
     },
-    // Expand recurrences server-side when supported (helps DavMail/Exchange).
-    expand: true,
-    // DavMail/Exchange uses .EML; Nextcloud/etc. use .ics. Default tsdav filter is .ics-only.
+    // Never expand server-side — store masters and expand locally per view.
+    expand: false,
     urlFilter: isCalendarObjectUrl
   })
 
-  const events: CalendarEvent[] = []
+  const out: StoredCalendarObject[] = []
   for (const obj of objects) {
-    if (!obj.data) continue
-    const expanded = expandVevent(obj.data, start, end, {
+    if (!obj.data || !obj.url) continue
+    out.push({
       href: obj.url,
       etag: obj.etag,
+      data: String(obj.data),
       calendarUrl
     })
-    events.push(...expanded)
   }
-  return events
+  return out
 }
 
+async function syncCalendarByToken(
+  client: Awaited<ReturnType<typeof createClient>>,
+  calendarUrl: string,
+  remote: { ctag?: string; syncToken?: string; reports?: string[] }
+): Promise<boolean> {
+  const meta = getCalendarSyncMeta(calendarUrl)
+  const supportsSync = Boolean(remote.reports?.includes('syncCollection') || remote.syncToken)
+  if (!supportsSync) return false
+
+  const localObjects = listStoredObjects([calendarUrl]).map((o) => ({
+    url: o.href,
+    etag: o.etag,
+    data: o.data
+  }))
+
+  try {
+    const synced = await client.smartCollectionSync({
+      collection: {
+        url: calendarUrl,
+        ctag: meta?.ctag ?? remote.ctag,
+        syncToken: meta?.syncToken ?? remote.syncToken,
+        reports: remote.reports,
+        objects: localObjects,
+        objectMultiGet: client.calendarMultiGet.bind(client),
+        fetchObjects: async () => {
+          const { start, end } = defaultSyncWindow()
+          const raw = await fetchRawObjectsInRange(client, calendarUrl, start, end)
+          return raw.map((o) => ({ url: o.href, etag: o.etag, data: o.data }))
+        }
+      },
+      account: {
+        accountType: 'caldav',
+        serverUrl: normalizeServerUrl(getSettings().serverUrl),
+        homeUrl: calendarUrl,
+        rootUrl: normalizeServerUrl(getSettings().serverUrl)
+      },
+      detailedResult: true
+    })
+
+    const bucket = synced.objects as {
+      created?: Array<{ url?: string; etag?: string; data?: string }>
+      updated?: Array<{ url?: string; etag?: string; data?: string }>
+      deleted?: Array<{ url?: string }>
+    }
+
+    const upserts: StoredCalendarObject[] = []
+    for (const obj of [...(bucket.created || []), ...(bucket.updated || [])]) {
+      if (!obj.url || !obj.data) continue
+      upserts.push({
+        href: obj.url,
+        etag: obj.etag,
+        data: String(obj.data),
+        calendarUrl
+      })
+    }
+    upsertStoredObjects(upserts)
+    removeStoredObjects((bucket.deleted || []).map((d) => d.url).filter(Boolean) as string[])
+
+    setCalendarSyncMeta({
+      calendarUrl,
+      ctag: synced.ctag || remote.ctag,
+      syncToken: synced.syncToken || meta?.syncToken,
+      lastSyncAt: Date.now(),
+      coveredStart: meta?.coveredStart,
+      coveredEnd: meta?.coveredEnd
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function syncCalendarWindowed(
+  client: Awaited<ReturnType<typeof createClient>>,
+  calendarUrl: string,
+  remote: { ctag?: string; syncToken?: string },
+  rangeStart?: string | Date,
+  rangeEnd?: string | Date,
+  force = false
+): Promise<boolean> {
+  const meta = getCalendarSyncMeta(calendarUrl)
+  if (!force && meta?.ctag && remote.ctag && `${meta.ctag}` === `${remote.ctag}`) {
+    return false
+  }
+
+  const emptyStore = listStoredObjects([calendarUrl]).length === 0
+  const window = emptyStore
+    ? defaultSyncWindow()
+    : viewportSyncWindow(rangeStart, rangeEnd)
+  const objects = await fetchRawObjectsInRange(client, calendarUrl, window.start, window.end)
+
+  if (emptyStore || force) {
+    // Full replace for this calendar when seeding or forced window refresh.
+    // Merge with objects outside the window when we already have data and aren't forcing wipe.
+    if (emptyStore) {
+      replaceCalendarObjects(calendarUrl, objects)
+    } else {
+      // Upsert window hits; leave unrelated hrefs alone (no reliable deletion without sync-token).
+      upsertStoredObjects(objects)
+    }
+  } else {
+    upsertStoredObjects(objects)
+  }
+
+  setCalendarSyncMeta({
+    calendarUrl,
+    ctag: remote.ctag,
+    syncToken: remote.syncToken || meta?.syncToken,
+    lastSyncAt: Date.now(),
+    coveredStart: window.start.toISOString(),
+    coveredEnd: window.end.toISOString()
+  })
+  return true
+}
+
+/**
+ * Incremental / viewport sync into the local object store.
+ * Does not return expanded events — call getCalendarEvents for the UI range.
+ */
 export async function syncCalendarEvents(
-  options: { forceRefresh?: boolean } = {}
+  options: {
+    forceRefresh?: boolean
+    rangeStart?: string | Date
+    rangeEnd?: string | Date
+  } = {}
 ): Promise<CalendarSyncResult> {
   const settings = getSettings()
-  const { start, end } = defaultSyncWindow()
-
-  const empty = (): CalendarSyncResult => ({
-    events: [],
-    fromCache: false,
-    fetchedAt: Date.now(),
-    rangeStart: start.toISOString(),
-    rangeEnd: end.toISOString()
-  })
-
-  // Never ship demo/seed events in the real app — empty until CalDAV is configured.
-  if (!hasCredentials(settings)) return empty()
-
-  const urls =
-    settings.enabledCalendarUrls.length > 0
-      ? settings.enabledCalendarUrls
-      : settings.calendarUrl
-        ? [settings.calendarUrl]
-        : []
-
-  if (urls.length === 0) return empty()
-
+  const fetchedAt = Date.now()
+  const urls = enabledCalendarUrls(settings)
   const fingerprint = eventCacheFingerprint(settings)
-  const cached = getCachedCalendar(fingerprint)
+  ensureObjectStoreFingerprint(fingerprint)
 
-  // Always prefer a local copy for soft loads so AppImage launches paint instantly.
-  // Renderer revalidates in the background when the copy is older than CACHE_MAX_AGE_MS.
-  if (!options.forceRefresh && cached) {
-    return {
-      events: cached.events,
-      fromCache: true,
-      fetchedAt: cached.fetchedAt,
-      rangeStart: cached.rangeStart,
-      rangeEnd: cached.rangeEnd
-    }
+  if (!hasCredentials(settings) || urls.length === 0) {
+    return { updated: false, fetchedAt, objectCount: 0 }
   }
 
   try {
     const client = await createClient(settings)
-    const bundles = await Promise.all(
-      urls.map((url) => fetchCalendarRange(client, url, start, end))
-    )
-    const events = mergeCalendarEvents(bundles.flat())
-    const entry = setCachedCalendar(events, start, end, fingerprint)
+    const calendars = await client.fetchCalendars()
+    const byUrl = new Map(calendars.map((c) => [c.url, c]))
+
+    let updated = false
+    for (const url of urls) {
+      const remote = byUrl.get(url) || { url, ctag: undefined, syncToken: undefined, reports: [] }
+      const meta = getCalendarSyncMeta(url)
+      const dirty =
+        options.forceRefresh ||
+        !meta?.ctag ||
+        !remote.ctag ||
+        `${meta.ctag}` !== `${remote.ctag}` ||
+        listStoredObjects([url]).length === 0
+
+      if (!dirty) continue
+
+      const viaToken = await syncCalendarByToken(client, url, {
+        ctag: remote.ctag,
+        syncToken: remote.syncToken,
+        reports: remote.reports
+      })
+      if (viaToken) {
+        updated = true
+        continue
+      }
+
+      const changed = await syncCalendarWindowed(
+        client,
+        url,
+        { ctag: remote.ctag, syncToken: remote.syncToken },
+        options.rangeStart,
+        options.rangeEnd,
+        Boolean(options.forceRefresh)
+      )
+      if (changed) updated = true
+    }
+
+    persistObjectStoreNow()
+    if (updated) clearEventCache()
+
     return {
-      events,
-      fromCache: false,
-      fetchedAt: entry.fetchedAt,
-      rangeStart: entry.rangeStart,
-      rangeEnd: entry.rangeEnd
+      updated,
+      fetchedAt,
+      objectCount: listStoredObjects(urls).length
     }
   } catch (err) {
-    if (cached) {
+    // Soft failure when we already have local data
+    if (objectStoreHasData() || getCachedCalendar(fingerprint)) {
       return {
-        events: cached.events,
-        fromCache: true,
-        fetchedAt: cached.fetchedAt,
-        rangeStart: cached.rangeStart,
-        rangeEnd: cached.rangeEnd
+        updated: false,
+        fetchedAt,
+        objectCount: listStoredObjects(urls).length
       }
     }
     throw formatAuthError(err)
@@ -496,8 +740,57 @@ function assertWriteOk(res: Response, action: string): void {
   }
 }
 
-function bumpCacheAfterWrite(): void {
-  invalidateEventCache()
+function isPreconditionFailed(err: unknown): boolean {
+  return err instanceof Error && /\b412\b/.test(err.message)
+}
+
+/** Prefer the ETag from a just-fetched object; never Prefer a stale client copy. */
+function etagForWrite(fresh?: string, fallback?: string): string | undefined {
+  return fresh || fallback || undefined
+}
+
+function icsHasRecurrenceId(icsData: string): boolean {
+  try {
+    const jcal = ICAL.parse(icsData)
+    const comp = new ICAL.Component(jcal)
+    const vevent = comp.getFirstSubcomponent('vevent')
+    return Boolean(vevent?.getFirstProperty('recurrence-id'))
+  } catch {
+    return /(?:^|\r?\n)RECURRENCE-ID[:;]/i.test(icsData)
+  }
+}
+
+function bumpCacheAfterWrite(calendarUrl?: string): void {
+  markCalendarsStale(calendarUrl ? [calendarUrl] : undefined)
+  clearEventCache()
+}
+
+async function refreshStoredObjectAfterWrite(
+  client: Awaited<ReturnType<typeof createClient>>,
+  calendarUrl: string,
+  href: string,
+  fallbackData?: string,
+  fallbackEtag?: string
+): Promise<void> {
+  try {
+    const raw = await fetchObjectRaw(client, calendarUrl, href)
+    upsertStoredObject({
+      href: raw.url,
+      etag: raw.etag || fallbackEtag,
+      data: raw.data,
+      calendarUrl
+    })
+  } catch {
+    if (fallbackData) {
+      upsertStoredObject({
+        href,
+        etag: fallbackEtag,
+        data: fallbackData,
+        calendarUrl
+      })
+    }
+  }
+  persistObjectStoreNow()
 }
 
 function writeResultFromResponse(res: Response, fallbackHref: string): CaldavWriteResult {
@@ -621,8 +914,16 @@ export async function createEvent(event: CalendarEvent): Promise<CaldavWriteResu
       iCalString
     })
     assertWriteOk(res, 'Create')
-    bumpCacheAfterWrite()
-    return writeResultFromResponse(res, href)
+    const result = writeResultFromResponse(res, href)
+    await refreshStoredObjectAfterWrite(
+      client,
+      calendarUrl,
+      result.href,
+      iCalString,
+      result.etag
+    )
+    bumpCacheAfterWrite(calendarUrl)
+    return result
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -647,43 +948,82 @@ export async function updateEvent(
     if (isRecurrenceInstance(event.uid) || event.href) {
       const href = event.href
       if (!href) throw new Error('Missing href for series update')
-      const raw = await fetchObjectRaw(client, calendarUrl, href)
-      const patched = patchMasterIcs(raw.data, {
-        summary: event.summary,
-        description: event.description || '',
-        location: event.location || '',
-        categories: event.categories || [],
-        start: event.start,
-        end: event.end,
-        allDay: event.allDay
-      })
-      const res = await client.updateCalendarObject({
-        calendarObject: {
-          url: raw.url,
-          etag: event.etag || raw.etag,
-          data: patched
-        }
-      })
-      assertWriteOk(res, 'Update')
-      bumpCacheAfterWrite()
-      return writeResultFromResponse(res, raw.url)
+      const putSeries = async (): Promise<CaldavWriteResult> => {
+        const raw = await fetchObjectRaw(client, calendarUrl, href)
+        const patched = patchMasterIcs(raw.data, {
+          summary: event.summary,
+          description: event.description || '',
+          location: event.location || '',
+          categories: event.categories || [],
+          start: event.start,
+          end: event.end,
+          allDay: event.allDay
+        })
+        const res = await client.updateCalendarObject({
+          calendarObject: {
+            url: raw.url,
+            etag: etagForWrite(raw.etag, event.etag),
+            data: patched
+          }
+        })
+        assertWriteOk(res, 'Update')
+        return writeResultFromResponse(res, raw.url)
+      }
+      try {
+        const result = await putSeries()
+        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href)
+        bumpCacheAfterWrite(calendarUrl)
+        return result
+      } catch (err) {
+        if (!isPreconditionFailed(err)) throw err
+        const result = await putSeries()
+        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href)
+        bumpCacheAfterWrite(calendarUrl)
+        return result
+      }
     }
 
     if (!event.href) {
       return createEvent(event)
     }
 
-    const iCalString = eventToIcs(event)
-    const res = await client.updateCalendarObject({
-      calendarObject: {
-        url: event.href,
-        etag: event.etag,
-        data: iCalString
-      }
-    })
-    assertWriteOk(res, 'Update')
-    bumpCacheAfterWrite()
-    return writeResultFromResponse(res, event.href)
+    const putSimple = async (): Promise<{ result: CaldavWriteResult; data: string }> => {
+      const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
+      const iCalString = eventToIcs({ ...event, etag: etagForWrite(raw.etag, event.etag) })
+      const res = await client.updateCalendarObject({
+        calendarObject: {
+          url: raw.url,
+          etag: etagForWrite(raw.etag, event.etag),
+          data: iCalString
+        }
+      })
+      assertWriteOk(res, 'Update')
+      return { result: writeResultFromResponse(res, raw.url), data: iCalString }
+    }
+    try {
+      const { result, data } = await putSimple()
+      await refreshStoredObjectAfterWrite(
+        client,
+        calendarUrl,
+        result.href,
+        data,
+        result.etag
+      )
+      bumpCacheAfterWrite(calendarUrl)
+      return result
+    } catch (err) {
+      if (!isPreconditionFailed(err)) throw err
+      const { result, data } = await putSimple()
+      await refreshStoredObjectAfterWrite(
+        client,
+        calendarUrl,
+        result.href,
+        data,
+        result.etag
+      )
+      bumpCacheAfterWrite(calendarUrl)
+      return result
+    }
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -711,17 +1051,43 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       ? event.href
       : joinCalendarHref(calendarUrl, filename)
 
-    if (event.href && event.etag && /exception|RECURRENCE-ID/i.test(event.href)) {
-      const res = await client.updateCalendarObject({
-        calendarObject: {
-          url: event.href,
-          etag: event.etag,
-          data: iCalString
-        }
-      })
-      assertWriteOk(res, 'Update occurrence')
-      bumpCacheAfterWrite()
-      return writeResultFromResponse(res, event.href)
+    if (event.href && (event.isException || /exception|RECURRENCE-ID/i.test(event.href))) {
+      const putException = async (): Promise<CaldavWriteResult> => {
+        const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
+        const res = await client.updateCalendarObject({
+          calendarObject: {
+            url: raw.url,
+            etag: etagForWrite(raw.etag, event.etag),
+            data: iCalString
+          }
+        })
+        assertWriteOk(res, 'Update occurrence')
+        return writeResultFromResponse(res, raw.url)
+      }
+      try {
+        const result = await putException()
+        await refreshStoredObjectAfterWrite(
+          client,
+          calendarUrl,
+          result.href,
+          iCalString,
+          result.etag
+        )
+        bumpCacheAfterWrite(calendarUrl)
+        return result
+      } catch (err) {
+        if (!isPreconditionFailed(err)) throw err
+        const result = await putException()
+        await refreshStoredObjectAfterWrite(
+          client,
+          calendarUrl,
+          result.href,
+          iCalString,
+          result.etag
+        )
+        bumpCacheAfterWrite(calendarUrl)
+        return result
+      }
     }
 
     const res = await client.createCalendarObject({
@@ -730,8 +1096,16 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       iCalString
     })
     assertWriteOk(res, 'Create occurrence exception')
-    bumpCacheAfterWrite()
-    return writeResultFromResponse(res, href)
+    const result = writeResultFromResponse(res, href)
+    await refreshStoredObjectAfterWrite(
+      client,
+      calendarUrl,
+      result.href,
+      iCalString,
+      result.etag
+    )
+    bumpCacheAfterWrite(calendarUrl)
+    return result
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -747,21 +1121,35 @@ export async function deleteEvent(
   if (!calendarUrl) throw new Error('No calendar selected for delete')
 
   try {
-    if (isRecurrenceInstance(event.uid) && scope === 'this') {
+    if ((isRecurrenceInstance(event.uid) || event.recurrenceId || event.isException) && scope === 'this') {
       await deleteOccurrence(event)
       return
     }
 
     if (!event.href) throw new Error('Missing href for delete')
     const client = await createClient(settings)
-    const res = await client.deleteCalendarObject({
-      calendarObject: {
-        url: event.href,
-        etag: event.etag
-      }
-    })
-    assertWriteOk(res, 'Delete')
-    bumpCacheAfterWrite()
+    const deleteOnce = async (etag?: string): Promise<Response> => {
+      const res = await client.deleteCalendarObject({
+        calendarObject: {
+          url: event.href!,
+          etag
+        }
+      })
+      if (res.status === 404 || res.status === 410) return res
+      assertWriteOk(res, 'Delete')
+      return res
+    }
+
+    try {
+      await deleteOnce(event.etag)
+    } catch (err) {
+      if (!isPreconditionFailed(err)) throw err
+      const raw = await fetchObjectRaw(client, calendarUrl, event.href)
+      await deleteOnce(etagForWrite(raw.etag, event.etag))
+    }
+    removeStoredObject(event.href)
+    persistObjectStoreNow()
+    bumpCacheAfterWrite(calendarUrl)
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -777,21 +1165,75 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
   const recurrenceId = event.recurrenceId || event.start
   try {
     const client = await createClient(settings)
-    const raw = await fetchObjectRaw(client, calendarUrl, event.href)
-    const patched = patchMasterIcs(raw.data, {
-      addExdate: recurrenceId,
-      addExdateAllDay: event.allDay
-    })
-    const res = await client.updateCalendarObject({
-      calendarObject: {
-        url: raw.url,
-        etag: event.etag || raw.etag,
-        data: patched
+
+    const applyOnce = async (): Promise<{
+      result: CaldavWriteResult
+      deleted: boolean
+      patchedData?: string
+    }> => {
+      const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
+      // Standalone exception object: delete that resource instead of EXDATE on it.
+      if (event.isException || icsHasRecurrenceId(raw.data)) {
+        const res = await client.deleteCalendarObject({
+          calendarObject: {
+            url: raw.url,
+            etag: etagForWrite(raw.etag, event.etag)
+          }
+        })
+        if (res.status !== 404 && res.status !== 410) assertWriteOk(res, 'Delete occurrence')
+        return { result: writeResultFromResponse(res, raw.url), deleted: true }
       }
-    })
-    assertWriteOk(res, 'Delete occurrence')
-    bumpCacheAfterWrite()
-    return writeResultFromResponse(res, raw.url)
+
+      const patched = patchMasterIcs(raw.data, {
+        addExdate: recurrenceId,
+        addExdateAllDay: event.allDay
+      })
+      const res = await client.updateCalendarObject({
+        calendarObject: {
+          url: raw.url,
+          etag: etagForWrite(raw.etag, event.etag),
+          data: patched
+        }
+      })
+      assertWriteOk(res, 'Delete occurrence')
+      return {
+        result: writeResultFromResponse(res, raw.url),
+        deleted: false,
+        patchedData: patched
+      }
+    }
+
+    const commitLocal = async (outcome: {
+      result: CaldavWriteResult
+      deleted: boolean
+      patchedData?: string
+    }): Promise<void> => {
+      if (outcome.deleted) {
+        removeStoredObject(outcome.result.href)
+        if (event.href && event.href !== outcome.result.href) removeStoredObject(event.href)
+      } else {
+        await refreshStoredObjectAfterWrite(
+          client,
+          calendarUrl,
+          outcome.result.href,
+          outcome.patchedData,
+          outcome.result.etag
+        )
+      }
+      persistObjectStoreNow()
+      bumpCacheAfterWrite(calendarUrl)
+    }
+
+    try {
+      const outcome = await applyOnce()
+      await commitLocal(outcome)
+      return outcome.result
+    } catch (err) {
+      if (!isPreconditionFailed(err)) throw err
+      const outcome = await applyOnce()
+      await commitLocal(outcome)
+      return outcome.result
+    }
   } catch (err) {
     throw formatAuthError(err)
   }

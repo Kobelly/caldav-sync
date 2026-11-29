@@ -5,6 +5,7 @@ import { getSettings, saveSettings, CaldavSettings } from './store'
 import {
   createEvent,
   deleteEvent,
+  getCalendarEvents,
   syncCalendarEvents,
   listCalendars,
   testConnection,
@@ -79,8 +80,23 @@ function registerIpc(): void {
 
   ipcMain.handle('caldav:listCalendars', async () => listCalendars())
   ipcMain.handle('caldav:testConnection', async () => testConnection())
-  ipcMain.handle('caldav:syncCalendarEvents', async (_event, forceRefresh = false) =>
-    syncCalendarEvents({ forceRefresh: Boolean(forceRefresh) })
+  ipcMain.handle(
+    'caldav:getCalendarEvents',
+    (_event, rangeStart: string, rangeEnd: string) => getCalendarEvents(rangeStart, rangeEnd)
+  )
+  ipcMain.handle(
+    'caldav:syncCalendarEvents',
+    async (
+      _event,
+      forceRefresh = false,
+      rangeStart?: string,
+      rangeEnd?: string
+    ) =>
+      syncCalendarEvents({
+        forceRefresh: Boolean(forceRefresh),
+        rangeStart,
+        rangeEnd
+      })
   )
   ipcMain.handle('caldav:createEvent', async (_event, event: CalendarEvent) => createEvent(event))
   ipcMain.handle(

@@ -3,6 +3,7 @@ import Store from 'electron-store'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import type { CalendarEvent, CaldavSettings, WeekdayIndex } from '../shared/types'
+import { clearObjectStore, ensureObjectStoreFingerprint } from './object-store'
 import {
   DEFAULT_WORK_DAYS,
   DEFAULT_WORK_DAY_END,
@@ -457,6 +458,18 @@ export function saveSettings(partial: Partial<CaldavSettings>): CaldavSettings {
     prev.enabledCalendarUrls.join('\0') !== next.enabledCalendarUrls.join('\0')
   ) {
     clearEventCache()
+    clearObjectStore()
+    ensureObjectStoreFingerprint(
+      [
+        next.serverUrl.replace(/\/+$/, ''),
+        next.username,
+        ...(next.enabledCalendarUrls.length
+          ? [...next.enabledCalendarUrls].sort()
+          : next.calendarUrl
+            ? [next.calendarUrl]
+            : [])
+      ].join('|')
+    )
   }
   return next
 }
