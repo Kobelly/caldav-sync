@@ -9,7 +9,6 @@ import type {
   EventAlarm,
   RecurrenceEditScope
 } from '../shared/types'
-import { seedEventsForRange } from '../shared/seed-events'
 import {
   baseEventUid,
   eventToIcs,
@@ -418,16 +417,16 @@ export async function syncCalendarEvents(
   const settings = getSettings()
   const { start, end } = defaultSyncWindow()
 
-  if (!hasCredentials(settings)) {
-    const events = seedEventsForRange(start, end)
-    return {
-      events,
-      fromCache: false,
-      fetchedAt: Date.now(),
-      rangeStart: start.toISOString(),
-      rangeEnd: end.toISOString()
-    }
-  }
+  const empty = (): CalendarSyncResult => ({
+    events: [],
+    fromCache: false,
+    fetchedAt: Date.now(),
+    rangeStart: start.toISOString(),
+    rangeEnd: end.toISOString()
+  })
+
+  // Never ship demo/seed events in the real app — empty until CalDAV is configured.
+  if (!hasCredentials(settings)) return empty()
 
   const urls =
     settings.enabledCalendarUrls.length > 0
@@ -436,16 +435,7 @@ export async function syncCalendarEvents(
         ? [settings.calendarUrl]
         : []
 
-  if (urls.length === 0) {
-    const events = seedEventsForRange(start, end)
-    return {
-      events,
-      fromCache: false,
-      fetchedAt: Date.now(),
-      rangeStart: start.toISOString(),
-      rangeEnd: end.toISOString()
-    }
-  }
+  if (urls.length === 0) return empty()
 
   const fingerprint = eventCacheFingerprint(settings)
   if (!options.forceRefresh) {

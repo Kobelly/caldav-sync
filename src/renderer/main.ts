@@ -15,7 +15,6 @@ import {
   DEFAULT_WORK_DAY_START,
   WORK_TIME_STEP_MINUTES
 } from '../shared/types'
-import { seedEventsForRange } from '../shared/seed-events'
 import { eventToIcs, eventsToIcs, isRecurrenceInstance } from '../shared/ics-export'
 
 const MAX_VISIBLE_EVENTS = 3
@@ -165,7 +164,7 @@ function api() {
       const end = new Date()
       end.setFullYear(end.getFullYear() + 2, end.getMonth() + 1, 1)
       return {
-        events: seedEventsForRange(start, end),
+        events: [],
         fromCache: false,
         fetchedAt: Date.now(),
         rangeStart: start.toISOString(),
@@ -1136,6 +1135,7 @@ async function reorderTag(fromTag: string, toTag: string): Promise<void> {
   order.splice(fromIdx, 1)
   order.splice(toIdx, 0, fromTag)
   settings = await api().saveSettings({ tagOrder: order })
+  preserveRangeScroll = true
   renderSidebarTags()
   renderCalendar()
 }
@@ -1145,6 +1145,7 @@ async function toggleTagVisibility(tag: string, visible: boolean): Promise<void>
   if (visible) current.delete(tag)
   else current.add(tag)
   settings = await api().saveSettings({ hiddenTags: [...current] })
+  preserveRangeScroll = true
   renderSidebarTags()
   renderCalendar()
 }
@@ -1160,6 +1161,7 @@ function previewTagColor(tag: string, color: string): void {
     if (el.dataset.tag !== tag) continue
     if (el.value.toLowerCase() !== color.toLowerCase()) el.value = color
   }
+  preserveRangeScroll = true
   renderCalendarViews()
 }
 
@@ -1183,6 +1185,7 @@ async function toggleTagSuppressed(tag: string, showInUi: boolean): Promise<void
     suppressedTags: [...suppressed],
     hiddenTags: [...hidden]
   })
+  preserveRangeScroll = true
   renderSidebarTags()
   renderSettingsTags()
   renderCalendar()
