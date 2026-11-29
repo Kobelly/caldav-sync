@@ -332,7 +332,10 @@ let events: CalendarEvent[] = []
 let knownCalendars: CalendarInfo[] = []
 let settings: CaldavSettings | null = null
 let activeDrag: ActiveDrag | null = null
-let preserveRangeScroll = false
+/** Remembered day/week scroll — DOM wipes zero scrollTop, so we keep our own copy. */
+let rangeScrollTop = 0
+/** Jump to ~current hour once (Today / entering a time view). Otherwise keep rangeScrollTop. */
+let scrollRangeToNow = false
 let searchQuery = ''
 let detailEventUid: string | null = null
 let detailIsNew = false
@@ -678,7 +681,6 @@ function scheduleHydrateAfterWrites(): void {
     }
     if (!hydrateAfterWritesNeeded) return
     hydrateAfterWritesNeeded = false
-    preserveRangeScroll = true
     void hydrateEventsFromStore()
   }, 120)
 }
@@ -716,7 +718,6 @@ async function pumpWriteQueue(): Promise<void> {
         }
         events.sort((a, b) => a.start.localeCompare(b.start))
         markDirty(job.uid)
-        preserveRangeScroll = true
         renderCalendar()
       }
       // create/update keep local dirty state already
@@ -1331,7 +1332,6 @@ async function reorderTag(fromTag: string, toTag: string): Promise<void> {
   order.splice(fromIdx, 1)
   order.splice(toIdx, 0, fromTag)
   settings = await api().saveSettings({ tagOrder: order })
-  preserveRangeScroll = true
   renderSidebarTags()
   renderCalendar()
 }
@@ -1341,7 +1341,6 @@ async function toggleTagVisibility(tag: string, visible: boolean): Promise<void>
   if (visible) current.delete(tag)
   else current.add(tag)
   settings = await api().saveSettings({ hiddenTags: [...current] })
-  preserveRangeScroll = true
   renderSidebarTags()
   renderCalendar()
 }
@@ -1392,7 +1391,6 @@ function previewTagColor(tag: string, color: string): void {
   for (const btn of tagColorPresets.querySelectorAll<HTMLButtonElement>('.tag-color-swatch')) {
     btn.classList.toggle('active', btn.dataset.color?.toLowerCase() === hex)
   }
-  preserveRangeScroll = true
   renderCalendarViews()
 }
 
@@ -1473,7 +1471,6 @@ async function toggleTagSuppressed(tag: string, showInUi: boolean): Promise<void
     suppressedTags: [...suppressed],
     hiddenTags: [...hidden]
   })
-  preserveRangeScroll = true
   renderSidebarTags()
   renderSettingsTags()
   renderCalendar()
@@ -1772,7 +1769,6 @@ function toggleEventTag(uid: string, tag: string): void {
   markDirty(uid)
   const keepOpen = contextMenuEventUid === uid
   const anchor = { ...contextMenuAnchor }
-  preserveRangeScroll = true
   ignoreScrollMenuClose = true
   renderCalendar()
   if (keepOpen) {
@@ -1850,7 +1846,6 @@ async function duplicateEventFromMenu(uid: string): Promise<void> {
   events.push(clone)
   markDirty(newUid)
   events.sort((a, b) => a.start.localeCompare(b.start))
-  preserveRangeScroll = true
   persistEvent(clone, 'create', 'all')
   renderCalendar()
   openEventDetail(newUid)
@@ -2203,7 +2198,6 @@ function closeEventDetail(): void {
     if (idx >= 0 && !events[idx].href) {
       clearDirty(detailEventUid)
       events.splice(idx, 1)
-      preserveRangeScroll = true
       renderCalendar()
     }
   }
@@ -2328,7 +2322,6 @@ async function applyEventDetail(event: Event): Promise<void> {
   }
   events[idx] = next
   markDirty(next.uid)
-  preserveRangeScroll = true
 
   const mode = detailIsNew || !next.href ? 'create' : 'update'
   persistEvent(next, mode, scope)
@@ -2371,7 +2364,6 @@ async function deleteEventByUid(uid: string): Promise<boolean> {
     events = events.filter((e) => e.uid !== uid)
   }
 
-  preserveRangeScroll = true
   renderCalendar()
 
   if (isLiveCalDav() && ev.href) {
@@ -2527,6 +2519,7 @@ function syncViewChooser(): void {
 }
 
 function setViewMode(mode: ViewMode): void {
+  const leavingMonth = viewMode === 'month' && mode !== 'month'
   viewMode = mode
   syncViewChooser()
   const isMonth = mode === 'month'
@@ -2539,6 +2532,8 @@ function setViewMode(mode: ViewMode): void {
   } catch {
     // ignore
   }
+  // First open of day/week (from month) should land near "now"; later re-renders keep scroll.
+  if (leavingMonth) scrollRangeToNow = true
   renderCalendar()
 }
 
@@ -2662,7 +2657,6 @@ async function updateEventLocalTimes(uid: string, start: Date, end: Date): Promi
   }
   markDirty(uid)
   events.sort((a, b) => a.start.localeCompare(b.start))
-  preserveRangeScroll = true
   renderCalendar()
 
   let scope: RecurrenceEditScope = 'all'
@@ -2810,7 +2804,6 @@ function endActiveDrag(commit: boolean): void {
   }
 
   if (!commit) {
-    preserveRangeScroll = true
     renderCalendar()
     return
   }
@@ -2819,7 +2812,6 @@ function endActiveDrag(commit: boolean): void {
   const start = dateAtDayMinutes(day, drag.previewStartMin)
   const end = dateAtDayMinutes(day, drag.previewEndMin)
   if (end <= start) {
-    preserveRangeScroll = true
     renderCalendar()
     return
   }
@@ -2926,7 +2918,11 @@ function renderRangeView(): void {
     year: viewMode === 'day' ? 'numeric' : undefined
   })
   const totalHeight = HOUR_HEIGHT_PX * 24
-  const savedScroll = rangeScroll.scrollTop
+  // Capture before wiping the grid — clearing children collapses scrollTop to 0.
+  if (rangeScroll.scrollTop > 0) rangeScrollTop = rangeScroll.scrollTop
+  const savedScroll = rangeScrollTop
+  const jumpToNow = scrollRangeToNow
+  scrollRangeToNow = false
 
   rangeHeader.innerHTML = ''
   rangeAllDay.innerHTML = ''
@@ -3122,13 +3118,13 @@ function renderRangeView(): void {
   rangeGrid.append(gutter, columns)
 
   requestAnimationFrame(() => {
-    if (preserveRangeScroll) {
-      rangeScroll.scrollTop = savedScroll
-      preserveRangeScroll = false
-    } else {
+    if (jumpToNow) {
       const anchorHour = new Date().getHours()
       rangeScroll.scrollTop = Math.max(0, (anchorHour - 1) * HOUR_HEIGHT_PX)
+    } else {
+      rangeScroll.scrollTop = savedScroll
     }
+    rangeScrollTop = rangeScroll.scrollTop
     syncTimeViewScrollbarGutter()
   })
 }
@@ -3394,7 +3390,6 @@ function shiftView(delta: number): void {
   } else {
     anchor.setMonth(anchor.getMonth() + delta, 1)
   }
-  if (viewMode !== 'month') preserveRangeScroll = true
   setViewAnchor(anchor)
   ensureCalendarReady()
 }
@@ -3427,6 +3422,7 @@ function bindUi(): void {
   btnMiniPrev.addEventListener('click', () => shiftMonthOnly(-1))
   btnMiniNext.addEventListener('click', () => shiftMonthOnly(1))
   btnToday.addEventListener('click', () => {
+    if (viewMode !== 'month') scrollRangeToNow = true
     setViewAnchor(new Date())
     ensureCalendarReady()
   })
@@ -3629,6 +3625,7 @@ function bindUi(): void {
   rangeScroll.addEventListener(
     'scroll',
     () => {
+      rangeScrollTop = rangeScroll.scrollTop
       if (ignoreScrollMenuClose) return
       if (!eventContextMenu.classList.contains('hidden')) closeEventContextMenu()
     },
