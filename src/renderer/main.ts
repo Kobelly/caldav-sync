@@ -3305,6 +3305,7 @@ function shiftView(delta: number): void {
   } else {
     anchor.setMonth(anchor.getMonth() + delta, 1)
   }
+  if (viewMode !== 'month') preserveRangeScroll = true
   setViewAnchor(anchor)
   ensureCalendarReady()
 }

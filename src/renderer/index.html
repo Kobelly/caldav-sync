@@ -405,44 +405,67 @@
             </button>
           </div>
           <form id="event-detail-form" class="event-detail-form">
-            <label>
-              <span class="field-label">Title</span>
-              <input id="detail-summary" name="summary" type="text" />
-            </label>
-            <div class="event-detail-row">
-              <label>
-                <span class="field-label">Start</span>
-                <input id="detail-start" name="start" type="datetime-local" />
+            <div class="event-detail-body">
+              <label class="event-detail-title-field">
+                <span class="field-label">Title</span>
+                <input id="detail-summary" name="summary" type="text" placeholder="Event title" />
               </label>
-              <label>
-                <span class="field-label">End</span>
-                <input id="detail-end" name="end" type="datetime-local" />
+
+              <div class="event-detail-when">
+                <div class="event-detail-row">
+                  <label>
+                    <span class="field-label">Start</span>
+                    <input id="detail-start" name="start" type="datetime-local" />
+                  </label>
+                  <label>
+                    <span class="field-label">End</span>
+                    <input id="detail-end" name="end" type="datetime-local" />
+                  </label>
+                </div>
+                <div class="event-detail-when-options">
+                  <label class="event-detail-check">
+                    <input id="detail-allday" name="allDay" type="checkbox" />
+                    <span>All day</span>
+                  </label>
+                  <div id="detail-recurring-badge" class="detail-recurring-badge hidden">
+                    <i class="fa-solid fa-repeat" aria-hidden="true"></i>
+                    <span>Recurring event</span>
+                  </div>
+                </div>
+              </div>
+
+              <label class="event-detail-location-field">
+                <span class="field-label">Location</span>
+                <input
+                  id="detail-location"
+                  name="location"
+                  type="text"
+                  placeholder="Add a location"
+                />
               </label>
+
+              <label class="event-detail-description-field">
+                <span class="field-label">Description</span>
+                <textarea
+                  id="detail-description"
+                  name="description"
+                  rows="6"
+                  placeholder="Notes"
+                ></textarea>
+              </label>
+
+              <div class="event-detail-meta-grid">
+                <div class="event-detail-meta">
+                  <div class="field-label">Tags</div>
+                  <div id="detail-tags" class="event-detail-tags"></div>
+                </div>
+                <div class="event-detail-meta">
+                  <div class="field-label">Reminders</div>
+                  <div id="detail-alarms" class="event-detail-alarms"></div>
+                </div>
+              </div>
             </div>
-            <label class="event-detail-check">
-              <input id="detail-allday" name="allDay" type="checkbox" />
-              <span>All day</span>
-            </label>
-            <div id="detail-recurring-badge" class="detail-recurring-badge hidden">
-              <i class="fa-solid fa-repeat" aria-hidden="true"></i>
-              <span>Recurring event</span>
-            </div>
-            <label>
-              <span class="field-label">Location</span>
-              <input id="detail-location" name="location" type="text" />
-            </label>
-            <label>
-              <span class="field-label">Description</span>
-              <textarea id="detail-description" name="description" rows="4"></textarea>
-            </label>
-            <div class="event-detail-meta">
-              <div class="field-label">Tags</div>
-              <div id="detail-tags" class="event-detail-tags"></div>
-            </div>
-            <div class="event-detail-meta">
-              <div class="field-label">Reminders</div>
-              <div id="detail-alarms" class="event-detail-alarms"></div>
-            </div>
+
             <div class="settings-actions detail-actions">
               <button type="button" id="btn-delete-detail" class="danger-btn">
                 <i class="fa-solid fa-trash" aria-hidden="true"></i>
