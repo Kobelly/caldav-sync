@@ -112,8 +112,20 @@ export function getStoredObject(href: string): StoredCalendarObject | null {
   return store.objects[href] || null
 }
 
-export function upsertStoredObject(obj: StoredCalendarObject): void {
+function objectContentChanged(
+  prev: StoredCalendarObject | undefined,
+  next: StoredCalendarObject
+): boolean {
+  if (!prev) return true
+  if ((prev.etag || '') !== (next.etag || '')) return true
+  if (prev.calendarUrl !== next.calendarUrl) return true
+  return prev.data !== next.data
+}
+
+export function upsertStoredObject(obj: StoredCalendarObject): boolean {
   const store = loadStore()
+  const prev = store.objects[obj.href]
+  if (!objectContentChanged(prev, obj)) return false
   store.objects[obj.href] = {
     href: obj.href,
     etag: obj.etag,
@@ -121,20 +133,27 @@ export function upsertStoredObject(obj: StoredCalendarObject): void {
     calendarUrl: obj.calendarUrl
   }
   schedulePersist()
+  return true
 }
 
-export function upsertStoredObjects(objs: StoredCalendarObject[]): void {
-  if (objs.length === 0) return
+/** Upsert objects; returns hrefs whose etag/data actually changed. */
+export function upsertStoredObjects(objs: StoredCalendarObject[]): string[] {
+  if (objs.length === 0) return []
   const store = loadStore()
+  const changed: string[] = []
   for (const obj of objs) {
+    const prev = store.objects[obj.href]
+    if (!objectContentChanged(prev, obj)) continue
     store.objects[obj.href] = {
       href: obj.href,
       etag: obj.etag,
       data: obj.data,
       calendarUrl: obj.calendarUrl
     }
+    changed.push(obj.href)
   }
-  schedulePersist()
+  if (changed.length > 0) schedulePersist()
+  return changed
 }
 
 export function removeStoredObject(href: string): void {

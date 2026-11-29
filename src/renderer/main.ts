@@ -3245,7 +3245,12 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
         end.toISOString()
       )
       lastSyncedAt = Date.now()
-      await hydrateEventsFromStore()
+      // Only re-expand when the object store actually changed — noop syncs were
+      // freezing the UI by re-parsing hundreds of ICS objects every few minutes.
+      if (result.updated || !calendarLoaded || forceRefresh) {
+        invalidateHydratedRange()
+        await hydrateEventsFromStore()
+      }
       if (result.updated) setStatus('Calendar updated')
     } catch (err) {
       if (!calendarLoaded && dirtyUids.size === 0) {
@@ -3261,7 +3266,9 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
     }
   })()
 
-  await syncInFlight
+  // Don't await here — callers use void syncInBackground(); awaiting blocked the
+  // renderer whenever something did wait on sync (focus / refresh / loadEvents).
+  if (forceRefresh) await syncInFlight
 }
 
 async function loadEvents(forceRefresh = false): Promise<void> {

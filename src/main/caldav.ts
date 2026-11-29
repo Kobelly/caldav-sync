@@ -481,32 +481,42 @@ function eventOverlapsRange(event: CalendarEvent, rangeStart: Date, rangeEnd: Da
   return start < rangeEnd && end > rangeStart
 }
 
-function expandStoredObjects(
+function yieldMain(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+/** Expand in batches so long sync/hydrate passes cannot freeze the UI. */
+async function expandStoredObjectsAsync(
   objects: StoredCalendarObject[],
   start: Date,
   end: Date
-): CalendarEvent[] {
+): Promise<CalendarEvent[]> {
   const events: CalendarEvent[] = []
-  for (const obj of objects) {
-    if (!obj.data) continue
-    const parsed = getParsedObject(obj)
-    if (!parsed) continue
-    events.push(
-      ...expandParsedVevents(parsed.vevents, start, end, {
-        href: obj.href,
-        etag: obj.etag,
-        calendarUrl: obj.calendarUrl
-      })
-    )
+  const batchSize = 20
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i]
+    if (obj?.data) {
+      const parsed = getParsedObject(obj)
+      if (parsed) {
+        events.push(
+          ...expandParsedVevents(parsed.vevents, start, end, {
+            href: obj.href,
+            etag: obj.etag,
+            calendarUrl: obj.calendarUrl
+          })
+        )
+      }
+    }
+    if ((i + 1) % batchSize === 0) await yieldMain()
   }
   return mergeCalendarEvents(events)
 }
 
 /** Local-only: expand stored ICS objects for a visible range. */
-export function getCalendarEvents(
+export async function getCalendarEvents(
   rangeStart: string | Date,
   rangeEnd: string | Date
-): CalendarEventsResult {
+): Promise<CalendarEventsResult> {
   const settings = getSettings()
   const start = new Date(rangeStart)
   const end = new Date(rangeEnd)
@@ -527,7 +537,7 @@ export function getCalendarEvents(
   if (objectStoreHasData()) {
     const objects = listStoredObjects(urls)
     return {
-      events: expandStoredObjects(objects, start, end),
+      events: await expandStoredObjectsAsync(objects, start, end),
       rangeStart: start.toISOString(),
       rangeEnd: end.toISOString(),
       fromStore: true,
@@ -621,15 +631,17 @@ async function fetchRawObjectsInRange(
   return toStoredObjects(calendarUrl, objects)
 }
 
+type TokenSyncResult = 'unsupported' | 'unchanged' | 'updated'
+
 async function syncCalendarByToken(
   client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
   remote: { ctag?: string; syncToken?: string; reports?: string[] }
-): Promise<boolean> {
+): Promise<TokenSyncResult> {
   const meta = getCalendarSyncMeta(calendarUrl)
   // Require an explicit syncCollection report — a bare syncToken (DavMail) is unreliable.
   const supportsSync = Boolean(remote.reports?.includes('syncCollection'))
-  if (!supportsSync) return false
+  if (!supportsSync) return 'unsupported'
 
   const localObjects = listStoredObjects([calendarUrl]).map((o) => ({
     url: o.href,
@@ -677,8 +689,8 @@ async function syncCalendarByToken(
         calendarUrl
       })
     }
-    upsertStoredObjects(upserts)
-    for (const obj of upserts) invalidateParsedObjectCache(obj.href)
+    const changedHrefs = upsertStoredObjects(upserts)
+    for (const href of changedHrefs) invalidateParsedObjectCache(href)
     const deleted = (bucket.deleted || []).map((d) => d.url).filter(Boolean) as string[]
     removeStoredObjects(deleted)
     for (const href of deleted) invalidateParsedObjectCache(href)
@@ -691,14 +703,14 @@ async function syncCalendarByToken(
       coveredStart: meta?.coveredStart,
       coveredEnd: meta?.coveredEnd
     })
-    return true
+    return changedHrefs.length > 0 || deleted.length > 0 ? 'updated' : 'unchanged'
   } catch {
-    return false
+    return 'unsupported'
   }
 }
 
 /** Soft sync freshness when the server has no usable ctag (common with DavMail). */
-const LOCAL_SYNC_FRESH_MS = 5 * 60 * 1000
+const LOCAL_SYNC_FRESH_MS = 15 * 60 * 1000
 
 function calendarNeedsSync(
   calendarUrl: string,
@@ -735,13 +747,15 @@ async function syncCalendarWindowed(
   const window = viewportSyncWindow(rangeStart, rangeEnd)
   const objects = await fetchRawObjectsInRange(client, calendarUrl, window.start, window.end)
 
+  let changed = emptyStore
   if (emptyStore) {
     replaceCalendarObjects(calendarUrl, objects)
     invalidateParsedObjectCache()
   } else {
     // Upsert window hits; leave unrelated hrefs alone (no reliable deletion without sync-token).
-    upsertStoredObjects(objects)
-    for (const obj of objects) invalidateParsedObjectCache(obj.href)
+    const changedHrefs = upsertStoredObjects(objects)
+    for (const href of changedHrefs) invalidateParsedObjectCache(href)
+    changed = changedHrefs.length > 0
   }
 
   const meta = getCalendarSyncMeta(calendarUrl)
@@ -753,7 +767,7 @@ async function syncCalendarWindowed(
     coveredStart: window.start.toISOString(),
     coveredEnd: window.end.toISOString()
   })
-  return true
+  return changed
 }
 
 /**
@@ -792,8 +806,11 @@ export async function syncCalendarEvents(
         syncToken: remote.syncToken,
         reports: remote.reports
       })
-      if (viaToken) {
+      if (viaToken === 'updated') {
         updated = true
+        continue
+      }
+      if (viaToken === 'unchanged') {
         continue
       }
 
@@ -808,8 +825,10 @@ export async function syncCalendarEvents(
       if (changed) updated = true
     }
 
-    persistObjectStoreNow()
-    if (updated) clearEventCache()
+    if (updated) {
+      persistObjectStoreNow()
+      clearEventCache()
+    }
 
     return {
       updated,
@@ -920,25 +939,31 @@ async function refreshStoredObjectAfterWrite(
 ): Promise<void> {
   // Prefer the ICS we just wrote — a follow-up REPORT often hangs on DavMail.
   if (fallbackData) {
-    upsertStoredObject({
-      href,
-      etag: fallbackEtag,
-      data: fallbackData,
-      calendarUrl
-    })
-    invalidateParsedObjectCache(href)
+    if (
+      upsertStoredObject({
+        href,
+        etag: fallbackEtag,
+        data: fallbackData,
+        calendarUrl
+      })
+    ) {
+      invalidateParsedObjectCache(href)
+    }
     persistObjectStoreNow()
     return
   }
   try {
     const raw = await fetchObjectRaw(_client, calendarUrl, href)
-    upsertStoredObject({
-      href: raw.url,
-      etag: raw.etag || fallbackEtag,
-      data: raw.data,
-      calendarUrl
-    })
-    invalidateParsedObjectCache(raw.url)
+    if (
+      upsertStoredObject({
+        href: raw.url,
+        etag: raw.etag || fallbackEtag,
+        data: raw.data,
+        calendarUrl
+      })
+    ) {
+      invalidateParsedObjectCache(raw.url)
+    }
   } catch {
     // Leave store as-is; next sync will reconcile.
   }

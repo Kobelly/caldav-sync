@@ -82,7 +82,8 @@ function registerIpc(): void {
   ipcMain.handle('caldav:testConnection', async () => testConnection())
   ipcMain.handle(
     'caldav:getCalendarEvents',
-    (_event, rangeStart: string, rangeEnd: string) => getCalendarEvents(rangeStart, rangeEnd)
+    async (_event, rangeStart: string, rangeEnd: string) =>
+      getCalendarEvents(rangeStart, rangeEnd)
   )
   ipcMain.handle(
     'caldav:syncCalendarEvents',
