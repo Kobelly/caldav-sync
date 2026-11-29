@@ -498,34 +498,68 @@ export function getCalendarEvents(
   }
 }
 
+function toStoredObjects(
+  calendarUrl: string,
+  objects: Array<{ url?: string; etag?: string; data?: string | { _cdata?: string } }>
+): StoredCalendarObject[] {
+  const out: StoredCalendarObject[] = []
+  for (const obj of objects) {
+    if (!obj.url) continue
+    const data =
+      typeof obj.data === 'string'
+        ? obj.data
+        : obj.data && typeof obj.data === 'object' && '_cdata' in obj.data
+          ? String((obj.data as { _cdata?: string })._cdata || '')
+          : ''
+    if (!data) continue
+    out.push({
+      href: obj.url,
+      etag: obj.etag,
+      data,
+      calendarUrl
+    })
+  }
+  return out
+}
+
+function isCollectionQuery404(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /collection query failed:\s*404/i.test(message) || /\b404\b.*not found/i.test(message)
+}
+
+/**
+ * Fetch unexpanded calendar objects. DavMail often 404s calendar-query with a
+ * time-range filter, so we fall back to an unfiltered collection fetch.
+ */
 async function fetchRawObjectsInRange(
   client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
   start: Date,
   end: Date
 ): Promise<StoredCalendarObject[]> {
+  const calendar = { url: calendarUrl }
+  try {
+    const objects = await client.fetchCalendarObjects({
+      calendar,
+      timeRange: {
+        start: start.toISOString(),
+        end: end.toISOString()
+      },
+      expand: false,
+      urlFilter: isCalendarObjectUrl
+    })
+    return toStoredObjects(calendarUrl, objects)
+  } catch (err) {
+    if (!isCollectionQuery404(err)) throw err
+  }
+
+  // DavMail / some gateways: unfiltered fetch (still no server-side expand).
   const objects = await client.fetchCalendarObjects({
-    calendar: { url: calendarUrl },
-    timeRange: {
-      start: start.toISOString(),
-      end: end.toISOString()
-    },
-    // Never expand server-side — store masters and expand locally per view.
+    calendar,
     expand: false,
     urlFilter: isCalendarObjectUrl
   })
-
-  const out: StoredCalendarObject[] = []
-  for (const obj of objects) {
-    if (!obj.data || !obj.url) continue
-    out.push({
-      href: obj.url,
-      etag: obj.etag,
-      data: String(obj.data),
-      calendarUrl
-    })
-  }
-  return out
+  return toStoredObjects(calendarUrl, objects)
 }
 
 async function syncCalendarByToken(
@@ -534,7 +568,8 @@ async function syncCalendarByToken(
   remote: { ctag?: string; syncToken?: string; reports?: string[] }
 ): Promise<boolean> {
   const meta = getCalendarSyncMeta(calendarUrl)
-  const supportsSync = Boolean(remote.reports?.includes('syncCollection') || remote.syncToken)
+  // Require an explicit syncCollection report — a bare syncToken (DavMail) is unreliable.
+  const supportsSync = Boolean(remote.reports?.includes('syncCollection'))
   if (!supportsSync) return false
 
   const localObjects = listStoredObjects([calendarUrl]).map((o) => ({
@@ -614,9 +649,8 @@ async function syncCalendarWindowed(
   }
 
   const emptyStore = listStoredObjects([calendarUrl]).length === 0
-  const window = emptyStore
-    ? defaultSyncWindow()
-    : viewportSyncWindow(rangeStart, rangeEnd)
+  // Prefer the visible viewport even on first sync — wide windows are slow on DavMail.
+  const window = viewportSyncWindow(rangeStart, rangeEnd)
   const objects = await fetchRawObjectsInRange(client, calendarUrl, window.start, window.end)
 
   if (emptyStore || force) {
