@@ -704,7 +704,8 @@ async function pumpWriteQueue(): Promise<void> {
       } else {
         await api().deleteEvent(job.event, job.scope)
         clearDirty(job.uid)
-        // Optimistic UI already removed the event; no hydrate between deletes.
+        // Optimistic UI already removed the event; hydrate once the queue drains.
+        scheduleHydrateAfterWrites()
       }
       setError(null)
     } catch (err) {

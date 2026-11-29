@@ -26,6 +26,7 @@ import {
 import {
   ensureObjectStoreFingerprint,
   getCalendarSyncMeta,
+  getStoredObject,
   listStoredObjects,
   markCalendarsStale,
   objectStoreHasData,
@@ -38,6 +39,21 @@ import {
   upsertStoredObjects,
   type StoredCalendarObject
 } from './object-store'
+
+/** DavMail often stalls on REPORT/DELETE; fail the write instead of hanging the queue. */
+const WRITE_TIMEOUT_MS = 20_000
+
+function withTimeout<T>(promise: Promise<T>, label: string, ms = WRITE_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`))
+    }, ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  }) as Promise<T>
+}
 
 export type { CalendarEvent, CalendarInfo }
 
@@ -807,14 +823,25 @@ function bumpCacheAfterWrite(calendarUrl?: string): void {
 }
 
 async function refreshStoredObjectAfterWrite(
-  client: Awaited<ReturnType<typeof createClient>>,
+  _client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
   href: string,
   fallbackData?: string,
   fallbackEtag?: string
 ): Promise<void> {
+  // Prefer the ICS we just wrote — a follow-up REPORT often hangs on DavMail.
+  if (fallbackData) {
+    upsertStoredObject({
+      href,
+      etag: fallbackEtag,
+      data: fallbackData,
+      calendarUrl
+    })
+    persistObjectStoreNow()
+    return
+  }
   try {
-    const raw = await fetchObjectRaw(client, calendarUrl, href)
+    const raw = await fetchObjectRaw(_client, calendarUrl, href)
     upsertStoredObject({
       href: raw.url,
       etag: raw.etag || fallbackEtag,
@@ -822,14 +849,7 @@ async function refreshStoredObjectAfterWrite(
       calendarUrl
     })
   } catch {
-    if (fallbackData) {
-      upsertStoredObject({
-        href,
-        etag: fallbackEtag,
-        data: fallbackData,
-        calendarUrl
-      })
-    }
+    // Leave store as-is; next sync will reconcile.
   }
   persistObjectStoreNow()
 }
@@ -858,14 +878,33 @@ async function fetchObjectRaw(
   calendarUrl: string,
   href: string
 ): Promise<{ url: string; etag?: string; data: string }> {
-  const objects = await client.fetchCalendarObjects({
-    calendar: { url: calendarUrl },
-    objectUrls: [href],
-    urlFilter: () => true
-  })
+  const objects = await withTimeout(
+    client.fetchCalendarObjects({
+      calendar: { url: calendarUrl },
+      objectUrls: [href],
+      urlFilter: () => true
+    }),
+    'Load calendar object'
+  )
   const obj = objects[0]
   if (!obj?.data) throw new Error('Could not load calendar object for update')
   return { url: obj.url || href, etag: obj.etag, data: String(obj.data) }
+}
+
+/** Prefer the local object store — avoids a DavMail REPORT round-trip on every write. */
+async function loadObjectForWrite(
+  client: Awaited<ReturnType<typeof createClient>>,
+  calendarUrl: string,
+  href: string,
+  preferNetwork = false
+): Promise<{ url: string; etag?: string; data: string }> {
+  if (!preferNetwork) {
+    const stored = getStoredObject(href)
+    if (stored?.data) {
+      return { url: stored.href, etag: stored.etag, data: stored.data }
+    }
+  }
+  return fetchObjectRaw(client, calendarUrl, href)
 }
 
 function patchMasterIcs(
@@ -949,11 +988,14 @@ export async function createEvent(event: CalendarEvent): Promise<CaldavWriteResu
       ...event,
       uid: baseEventUid(event.uid) || event.uid
     })
-    const res = await client.createCalendarObject({
-      calendar: { url: calendarUrl },
-      filename,
-      iCalString
-    })
+    const res = await withTimeout(
+      client.createCalendarObject({
+        calendar: { url: calendarUrl },
+        filename,
+        iCalString
+      }),
+      'Create'
+    )
     assertWriteOk(res, 'Create')
     const result = writeResultFromResponse(res, href)
     await refreshStoredObjectAfterWrite(
@@ -989,8 +1031,11 @@ export async function updateEvent(
     if (isRecurrenceInstance(event.uid) || event.href) {
       const href = event.href
       if (!href) throw new Error('Missing href for series update')
-      const putSeries = async (): Promise<CaldavWriteResult> => {
-        const raw = await fetchObjectRaw(client, calendarUrl, href)
+      const putSeries = async (preferNetwork: boolean): Promise<{
+        result: CaldavWriteResult
+        data: string
+      }> => {
+        const raw = await loadObjectForWrite(client, calendarUrl, href, preferNetwork)
         const patched = patchMasterIcs(raw.data, {
           summary: event.summary,
           description: event.description || '',
@@ -1000,25 +1045,28 @@ export async function updateEvent(
           end: event.end,
           allDay: event.allDay
         })
-        const res = await client.updateCalendarObject({
-          calendarObject: {
-            url: raw.url,
-            etag: etagForWrite(raw.etag, event.etag),
-            data: patched
-          }
-        })
+        const res = await withTimeout(
+          client.updateCalendarObject({
+            calendarObject: {
+              url: raw.url,
+              etag: etagForWrite(raw.etag, event.etag),
+              data: patched
+            }
+          }),
+          'Update'
+        )
         assertWriteOk(res, 'Update')
-        return writeResultFromResponse(res, raw.url)
+        return { result: writeResultFromResponse(res, raw.url), data: patched }
       }
       try {
-        const result = await putSeries()
-        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href)
+        const { result, data } = await putSeries(false)
+        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
         bumpCacheAfterWrite(calendarUrl)
         return result
       } catch (err) {
         if (!isPreconditionFailed(err)) throw err
-        const result = await putSeries()
-        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href)
+        const { result, data } = await putSeries(true)
+        await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
         bumpCacheAfterWrite(calendarUrl)
         return result
       }
@@ -1028,21 +1076,27 @@ export async function updateEvent(
       return createEvent(event)
     }
 
-    const putSimple = async (): Promise<{ result: CaldavWriteResult; data: string }> => {
-      const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
+    const putSimple = async (preferNetwork: boolean): Promise<{
+      result: CaldavWriteResult
+      data: string
+    }> => {
+      const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
       const iCalString = eventToIcs({ ...event, etag: etagForWrite(raw.etag, event.etag) })
-      const res = await client.updateCalendarObject({
-        calendarObject: {
-          url: raw.url,
-          etag: etagForWrite(raw.etag, event.etag),
-          data: iCalString
-        }
-      })
+      const res = await withTimeout(
+        client.updateCalendarObject({
+          calendarObject: {
+            url: raw.url,
+            etag: etagForWrite(raw.etag, event.etag),
+            data: iCalString
+          }
+        }),
+        'Update'
+      )
       assertWriteOk(res, 'Update')
       return { result: writeResultFromResponse(res, raw.url), data: iCalString }
     }
     try {
-      const { result, data } = await putSimple()
+      const { result, data } = await putSimple(false)
       await refreshStoredObjectAfterWrite(
         client,
         calendarUrl,
@@ -1054,7 +1108,7 @@ export async function updateEvent(
       return result
     } catch (err) {
       if (!isPreconditionFailed(err)) throw err
-      const { result, data } = await putSimple()
+      const { result, data } = await putSimple(true)
       await refreshStoredObjectAfterWrite(
         client,
         calendarUrl,
@@ -1093,20 +1147,23 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       : joinCalendarHref(calendarUrl, filename)
 
     if (event.href && (event.isException || /exception|RECURRENCE-ID/i.test(event.href))) {
-      const putException = async (): Promise<CaldavWriteResult> => {
-        const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
-        const res = await client.updateCalendarObject({
-          calendarObject: {
-            url: raw.url,
-            etag: etagForWrite(raw.etag, event.etag),
-            data: iCalString
-          }
-        })
+      const putException = async (preferNetwork: boolean): Promise<CaldavWriteResult> => {
+        const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
+        const res = await withTimeout(
+          client.updateCalendarObject({
+            calendarObject: {
+              url: raw.url,
+              etag: etagForWrite(raw.etag, event.etag),
+              data: iCalString
+            }
+          }),
+          'Update occurrence'
+        )
         assertWriteOk(res, 'Update occurrence')
         return writeResultFromResponse(res, raw.url)
       }
       try {
-        const result = await putException()
+        const result = await putException(false)
         await refreshStoredObjectAfterWrite(
           client,
           calendarUrl,
@@ -1118,7 +1175,7 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
         return result
       } catch (err) {
         if (!isPreconditionFailed(err)) throw err
-        const result = await putException()
+        const result = await putException(true)
         await refreshStoredObjectAfterWrite(
           client,
           calendarUrl,
@@ -1131,11 +1188,14 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       }
     }
 
-    const res = await client.createCalendarObject({
-      calendar: { url: calendarUrl },
-      filename,
-      iCalString
-    })
+    const res = await withTimeout(
+      client.createCalendarObject({
+        calendar: { url: calendarUrl },
+        filename,
+        iCalString
+      }),
+      'Create occurrence exception'
+    )
     assertWriteOk(res, 'Create occurrence exception')
     const result = writeResultFromResponse(res, href)
     await refreshStoredObjectAfterWrite(
@@ -1169,24 +1229,28 @@ export async function deleteEvent(
 
     if (!event.href) throw new Error('Missing href for delete')
     const client = await createClient(settings)
+    const stored = getStoredObject(event.href)
     const deleteOnce = async (etag?: string): Promise<Response> => {
-      const res = await client.deleteCalendarObject({
-        calendarObject: {
-          url: event.href!,
-          etag
-        }
-      })
+      const res = await withTimeout(
+        client.deleteCalendarObject({
+          calendarObject: {
+            url: event.href!,
+            etag
+          }
+        }),
+        'Delete'
+      )
       if (res.status === 404 || res.status === 410) return res
       assertWriteOk(res, 'Delete')
       return res
     }
 
     try {
-      await deleteOnce(event.etag)
+      await deleteOnce(etagForWrite(stored?.etag, event.etag))
     } catch (err) {
       if (!isPreconditionFailed(err)) throw err
-      const raw = await fetchObjectRaw(client, calendarUrl, event.href)
-      await deleteOnce(etagForWrite(raw.etag, event.etag))
+      // Stale etag: retry without If-Match rather than hanging on another REPORT.
+      await deleteOnce(undefined)
     }
     removeStoredObject(event.href)
     persistObjectStoreNow()
@@ -1207,20 +1271,23 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
   try {
     const client = await createClient(settings)
 
-    const applyOnce = async (): Promise<{
+    const applyOnce = async (preferNetwork: boolean): Promise<{
       result: CaldavWriteResult
       deleted: boolean
       patchedData?: string
     }> => {
-      const raw = await fetchObjectRaw(client, calendarUrl, event.href!)
+      const raw = await loadObjectForWrite(client, calendarUrl, event.href!, preferNetwork)
       // Standalone exception object: delete that resource instead of EXDATE on it.
       if (event.isException || icsHasRecurrenceId(raw.data)) {
-        const res = await client.deleteCalendarObject({
-          calendarObject: {
-            url: raw.url,
-            etag: etagForWrite(raw.etag, event.etag)
-          }
-        })
+        const res = await withTimeout(
+          client.deleteCalendarObject({
+            calendarObject: {
+              url: raw.url,
+              etag: etagForWrite(raw.etag, event.etag)
+            }
+          }),
+          'Delete occurrence'
+        )
         if (res.status !== 404 && res.status !== 410) assertWriteOk(res, 'Delete occurrence')
         return { result: writeResultFromResponse(res, raw.url), deleted: true }
       }
@@ -1229,13 +1296,16 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
         addExdate: recurrenceId,
         addExdateAllDay: event.allDay
       })
-      const res = await client.updateCalendarObject({
-        calendarObject: {
-          url: raw.url,
-          etag: etagForWrite(raw.etag, event.etag),
-          data: patched
-        }
-      })
+      const res = await withTimeout(
+        client.updateCalendarObject({
+          calendarObject: {
+            url: raw.url,
+            etag: etagForWrite(raw.etag, event.etag),
+            data: patched
+          }
+        }),
+        'Delete occurrence'
+      )
       assertWriteOk(res, 'Delete occurrence')
       return {
         result: writeResultFromResponse(res, raw.url),
@@ -1244,35 +1314,35 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
       }
     }
 
-    const commitLocal = async (outcome: {
+    const commitLocal = (outcome: {
       result: CaldavWriteResult
       deleted: boolean
       patchedData?: string
-    }): Promise<void> => {
+    }): void => {
       if (outcome.deleted) {
         removeStoredObject(outcome.result.href)
         if (event.href && event.href !== outcome.result.href) removeStoredObject(event.href)
-      } else {
-        await refreshStoredObjectAfterWrite(
-          client,
-          calendarUrl,
-          outcome.result.href,
-          outcome.patchedData,
-          outcome.result.etag
-        )
+      } else if (outcome.patchedData) {
+        // Write the patched ICS straight to the store — skip a follow-up REPORT.
+        upsertStoredObject({
+          href: outcome.result.href,
+          etag: outcome.result.etag,
+          data: outcome.patchedData,
+          calendarUrl
+        })
       }
       persistObjectStoreNow()
       bumpCacheAfterWrite(calendarUrl)
     }
 
     try {
-      const outcome = await applyOnce()
-      await commitLocal(outcome)
+      const outcome = await applyOnce(false)
+      commitLocal(outcome)
       return outcome.result
     } catch (err) {
       if (!isPreconditionFailed(err)) throw err
-      const outcome = await applyOnce()
-      await commitLocal(outcome)
+      const outcome = await applyOnce(true)
+      commitLocal(outcome)
       return outcome.result
     }
   } catch (err) {
