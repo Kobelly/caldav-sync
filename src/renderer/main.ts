@@ -381,6 +381,8 @@ type WriteJob =
 const writeQueue: WriteJob[] = []
 let writePumpRunning = false
 let calendarSyncing = false
+let hydrateAfterWritesTimer: ReturnType<typeof setTimeout> | null = null
+let hydrateAfterWritesNeeded = false
 let calendarLoaded = false
 let lastSyncedAt = 0
 let syncInFlight: Promise<void> | null = null
@@ -662,6 +664,23 @@ function enqueueWrite(
   void pumpWriteQueue()
 }
 
+/** Re-read local store after the write queue drains — never between deletes. */
+function scheduleHydrateAfterWrites(): void {
+  hydrateAfterWritesNeeded = true
+  if (hydrateAfterWritesTimer) clearTimeout(hydrateAfterWritesTimer)
+  hydrateAfterWritesTimer = setTimeout(() => {
+    hydrateAfterWritesTimer = null
+    if (writePumpRunning || writeQueue.length > 0) {
+      scheduleHydrateAfterWrites()
+      return
+    }
+    if (!hydrateAfterWritesNeeded) return
+    hydrateAfterWritesNeeded = false
+    preserveRangeScroll = true
+    void hydrateEventsFromStore()
+  }, 120)
+}
+
 async function pumpWriteQueue(): Promise<void> {
   if (writePumpRunning) return
   writePumpRunning = true
@@ -674,17 +693,18 @@ async function pumpWriteQueue(): Promise<void> {
       if (job.type === 'create') {
         const result = await api().createEvent(job.event)
         applyWriteResult(job.uid, result)
+        // Creates need href/etag from server — refresh after queue drains.
+        scheduleHydrateAfterWrites()
       } else if (job.type === 'update') {
         const result = await api().updateEvent(job.event, job.scope)
         applyWriteResult(job.uid, result)
+        scheduleHydrateAfterWrites()
       } else {
         await api().deleteEvent(job.event, job.scope)
         clearDirty(job.uid)
+        // Optimistic UI already removed the event; no hydrate between deletes.
       }
       setError(null)
-      // Object store was patched in main — refresh visible range without a full sync.
-      preserveRangeScroll = true
-      await hydrateEventsFromStore()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       if (job.type === 'delete') {
@@ -706,6 +726,7 @@ async function pumpWriteQueue(): Promise<void> {
 
   writePumpRunning = false
   updateSyncIndicator()
+  if (hydrateAfterWritesNeeded) scheduleHydrateAfterWrites()
 }
 
 function setSettingsNavActive(sectionId: string): void {
