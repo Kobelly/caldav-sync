@@ -1214,32 +1214,23 @@ function sameStringMap(a: Record<string, string>, b: Record<string, string>): bo
   return ak.every((k) => a[k] === b[k])
 }
 
-/** Drop persisted tag prefs for names that no longer appear on any loaded event. */
+/**
+ * Trim tag *order* entries that are gone from the current view's events.
+ * Never delete tagColors / suppressed / hidden — with range-based loading,
+ * "undiscovered" only means "not on this page", and wiping colors resets them.
+ */
 async function pruneTagSettingsToDiscovered(): Promise<void> {
   if (!settings) return
   const known = new Set(discoveredTags())
+  // Keep order for tags still visible; retain prefs for everything else.
   const tagOrder = (settings.tagOrder || []).filter((tag) => known.has(tag))
-  const tagColors = Object.fromEntries(
-    Object.entries(settings.tagColors || {}).filter(([tag]) => known.has(tag))
-  )
-  const suppressedTags = (settings.suppressedTags || []).filter((tag) => known.has(tag))
-  const hiddenTags = (settings.hiddenTags || []).filter((tag) => known.has(tag))
-
-  if (
-    sameStringList(tagOrder, settings.tagOrder || []) &&
-    sameStringMap(tagColors, settings.tagColors || {}) &&
-    sameStringList(suppressedTags, settings.suppressedTags || []) &&
-    sameStringList(hiddenTags, settings.hiddenTags || [])
-  ) {
-    return
+  for (const tag of known) {
+    if (!tagOrder.includes(tag)) tagOrder.push(tag)
   }
 
-  settings = await api().saveSettings({
-    tagOrder,
-    tagColors,
-    suppressedTags,
-    hiddenTags
-  })
+  if (sameStringList(tagOrder, settings.tagOrder || [])) return
+
+  settings = await api().saveSettings({ tagOrder })
 }
 
 let tagDragFrom: string | null = null
