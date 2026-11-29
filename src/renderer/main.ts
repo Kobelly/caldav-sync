@@ -2172,24 +2172,6 @@ function fillDetailTagsAndAlarms(ev: CalendarEvent): void {
     }
   }
 
-  const alarmsHost = document.getElementById('detail-alarms') as HTMLDivElement
-  alarmsHost.innerHTML = ''
-  const alarms = ev.alarms || []
-  if (alarms.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'event-detail-empty'
-    empty.textContent = 'No reminders'
-    alarmsHost.appendChild(empty)
-  } else {
-    for (const alarm of alarms) {
-      const row = document.createElement('div')
-      row.className = 'event-detail-alarm'
-      row.textContent = alarm.description
-        ? `${alarm.trigger} — ${alarm.description}`
-        : alarm.trigger
-      alarmsHost.appendChild(row)
-    }
-  }
 }
 
 function closeEventDetail(): void {

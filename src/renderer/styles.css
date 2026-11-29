@@ -2287,10 +2287,7 @@ select:focus {
   border-color: var(--accent);
 }
 
-.event-detail-meta-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.65rem;
+.event-detail-meta {
   padding-top: 0.15rem;
   border-top: 1px solid var(--border-soft);
   margin-top: 0.15rem;
@@ -2300,8 +2297,7 @@ select:focus {
   margin-bottom: 0.3rem;
 }
 
-.event-detail-tags,
-.event-detail-alarms {
+.event-detail-tags {
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem;
@@ -2327,16 +2323,6 @@ select:focus {
   height: 8px;
   border-radius: 2px;
   flex-shrink: 0;
-}
-
-.event-detail-alarms {
-  flex-direction: column;
-  gap: 0.2rem;
-}
-
-.event-detail-alarm {
-  font-size: 0.82rem;
-  color: var(--text-secondary);
 }
 
 .event-detail-empty {
@@ -2372,8 +2358,7 @@ select:focus {
 }
 
 @media (max-width: 520px) {
-  .event-detail-row,
-  .event-detail-meta-grid {
+  .event-detail-row {
     grid-template-columns: 1fr;
   }
 }
