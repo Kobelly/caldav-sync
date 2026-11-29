@@ -635,6 +635,29 @@ async function syncCalendarByToken(
   }
 }
 
+/** Soft sync freshness when the server has no usable ctag (common with DavMail). */
+const LOCAL_SYNC_FRESH_MS = 5 * 60 * 1000
+
+function calendarNeedsSync(
+  calendarUrl: string,
+  remote: { ctag?: string },
+  force: boolean
+): boolean {
+  if (force) return true
+  if (listStoredObjects([calendarUrl]).length === 0) return true
+
+  const meta = getCalendarSyncMeta(calendarUrl)
+  if (!meta?.lastSyncAt || meta.lastSyncAt <= 0) return true
+
+  // When both sides expose ctag, trust it.
+  if (meta.ctag && remote.ctag) {
+    return `${meta.ctag}` !== `${remote.ctag}`
+  }
+
+  // No reliable ctag (DavMail): time-throttle instead of re-fetching every focus/tick.
+  return Date.now() - meta.lastSyncAt >= LOCAL_SYNC_FRESH_MS
+}
+
 async function syncCalendarWindowed(
   client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
@@ -643,32 +666,24 @@ async function syncCalendarWindowed(
   rangeEnd?: string | Date,
   force = false
 ): Promise<boolean> {
-  const meta = getCalendarSyncMeta(calendarUrl)
-  if (!force && meta?.ctag && remote.ctag && `${meta.ctag}` === `${remote.ctag}`) {
-    return false
-  }
+  if (!calendarNeedsSync(calendarUrl, remote, force)) return false
 
   const emptyStore = listStoredObjects([calendarUrl]).length === 0
   // Prefer the visible viewport even on first sync — wide windows are slow on DavMail.
   const window = viewportSyncWindow(rangeStart, rangeEnd)
   const objects = await fetchRawObjectsInRange(client, calendarUrl, window.start, window.end)
 
-  if (emptyStore || force) {
-    // Full replace for this calendar when seeding or forced window refresh.
-    // Merge with objects outside the window when we already have data and aren't forcing wipe.
-    if (emptyStore) {
-      replaceCalendarObjects(calendarUrl, objects)
-    } else {
-      // Upsert window hits; leave unrelated hrefs alone (no reliable deletion without sync-token).
-      upsertStoredObjects(objects)
-    }
+  if (emptyStore) {
+    replaceCalendarObjects(calendarUrl, objects)
   } else {
+    // Upsert window hits; leave unrelated hrefs alone (no reliable deletion without sync-token).
     upsertStoredObjects(objects)
   }
 
+  const meta = getCalendarSyncMeta(calendarUrl)
   setCalendarSyncMeta({
     calendarUrl,
-    ctag: remote.ctag,
+    ctag: remote.ctag || meta?.ctag,
     syncToken: remote.syncToken || meta?.syncToken,
     lastSyncAt: Date.now(),
     coveredStart: window.start.toISOString(),
@@ -706,15 +721,7 @@ export async function syncCalendarEvents(
     let updated = false
     for (const url of urls) {
       const remote = byUrl.get(url) || { url, ctag: undefined, syncToken: undefined, reports: [] }
-      const meta = getCalendarSyncMeta(url)
-      const dirty =
-        options.forceRefresh ||
-        !meta?.ctag ||
-        !remote.ctag ||
-        `${meta.ctag}` !== `${remote.ctag}` ||
-        listStoredObjects([url]).length === 0
-
-      if (!dirty) continue
+      if (!calendarNeedsSync(url, remote, Boolean(options.forceRefresh))) continue
 
       const viaToken = await syncCalendarByToken(client, url, {
         ctag: remote.ctag,

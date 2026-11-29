@@ -3201,6 +3201,16 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
     if (!forceRefresh) return
   }
 
+  // Already fresh in this session — skip the spinner entirely.
+  if (
+    !forceRefresh &&
+    calendarLoaded &&
+    lastSyncedAt > 0 &&
+    Date.now() - lastSyncedAt < AUTO_REFRESH_MS
+  ) {
+    return
+  }
+
   const { start, end } = visibleQueryRange()
   calendarSyncing = true
   updateSyncIndicator()
@@ -3213,7 +3223,7 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
         start.toISOString(),
         end.toISOString()
       )
-      lastSyncedAt = result.fetchedAt || Date.now()
+      lastSyncedAt = Date.now()
       await hydrateEventsFromStore()
       if (result.updated) setStatus('Calendar updated')
     } catch (err) {
