@@ -500,7 +500,7 @@ async function expandStoredObjectsAsync(
       if (parsed) {
         events.push(
           ...expandParsedVevents(parsed.vevents, start, end, {
-            href: obj.href,
+            href: absoluteObjectHref(obj.href, obj.calendarUrl),
             etag: obj.etag,
             calendarUrl: obj.calendarUrl
           })
@@ -567,6 +567,43 @@ export async function getCalendarEvents(
   }
 }
 
+/** DavMail sometimes returns path-only hrefs; fetch/delete need absolute URLs. */
+function absoluteObjectHref(href: string, baseUrl: string): string {
+  const raw = href.trim()
+  if (!raw) return raw
+  if (/^https?:\/\//i.test(raw)) return raw
+  try {
+    const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`
+    return new URL(raw, base).href
+  } catch {
+    return raw
+  }
+}
+
+function lookupStoredObject(
+  href: string,
+  calendarUrl: string
+): StoredCalendarObject | null {
+  const direct = getStoredObject(href)
+  if (direct) {
+    return { ...direct, href: absoluteObjectHref(direct.href, calendarUrl) }
+  }
+  const abs = absoluteObjectHref(href, calendarUrl)
+  if (abs !== href) {
+    const byAbs = getStoredObject(abs)
+    if (byAbs) return { ...byAbs, href: abs }
+  }
+  try {
+    const u = new URL(abs)
+    const path = `${u.pathname}${u.search}`
+    const byPath = getStoredObject(path)
+    if (byPath) return { ...byPath, href: abs }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
 function toStoredObjects(
   calendarUrl: string,
   objects: Array<{ url?: string; etag?: string; data?: string | { _cdata?: string } }>
@@ -582,7 +619,7 @@ function toStoredObjects(
           : ''
     if (!data) continue
     out.push({
-      href: obj.url,
+      href: absoluteObjectHref(obj.url, calendarUrl),
       etag: obj.etag,
       data,
       calendarUrl
@@ -970,11 +1007,16 @@ async function refreshStoredObjectAfterWrite(
   persistObjectStoreNow()
 }
 
-function writeResultFromResponse(res: Response, fallbackHref: string): CaldavWriteResult {
+function writeResultFromResponse(
+  res: Response,
+  fallbackHref: string,
+  baseUrl?: string
+): CaldavWriteResult {
   const etag = res.headers.get('etag') || res.headers.get('ETag') || undefined
   const location = res.headers.get('location') || res.headers.get('Location')
+  const href = location || fallbackHref
   return {
-    href: location || fallbackHref,
+    href: baseUrl ? absoluteObjectHref(href, baseUrl) : href,
     etag: etag || undefined
   }
 }
@@ -994,17 +1036,22 @@ async function fetchObjectRaw(
   calendarUrl: string,
   href: string
 ): Promise<{ url: string; etag?: string; data: string }> {
+  const objectUrl = absoluteObjectHref(href, calendarUrl)
   const objects = await withTimeout(
     client.fetchCalendarObjects({
       calendar: { url: calendarUrl },
-      objectUrls: [href],
+      objectUrls: [objectUrl],
       urlFilter: () => true
     }),
     'Load calendar object'
   )
   const obj = objects[0]
   if (!obj?.data) throw new Error('Could not load calendar object for update')
-  return { url: obj.url || href, etag: obj.etag, data: String(obj.data) }
+  return {
+    url: absoluteObjectHref(obj.url || objectUrl, calendarUrl),
+    etag: obj.etag,
+    data: String(obj.data)
+  }
 }
 
 /** Prefer the local object store — avoids a DavMail REPORT round-trip on every write. */
@@ -1015,7 +1062,7 @@ async function loadObjectForWrite(
   preferNetwork = false
 ): Promise<{ url: string; etag?: string; data: string }> {
   if (!preferNetwork) {
-    const stored = getStoredObject(href)
+    const stored = lookupStoredObject(href, calendarUrl)
     if (stored?.data) {
       return { url: stored.href, etag: stored.etag, data: stored.data }
     }
@@ -1113,7 +1160,7 @@ export async function createEvent(event: CalendarEvent): Promise<CaldavWriteResu
       'Create'
     )
     assertWriteOk(res, 'Create')
-    const result = writeResultFromResponse(res, href)
+    const result = writeResultFromResponse(res, href, calendarUrl)
     await refreshStoredObjectAfterWrite(
       client,
       calendarUrl,
@@ -1169,7 +1216,7 @@ export async function updateEvent(
           'Update'
         )
         assertWriteOk(res, 'Update')
-        return { result: writeResultFromResponse(res, raw.url), data: patched }
+        return { result: writeResultFromResponse(res, raw.url, calendarUrl), data: patched }
       })
       await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
       bumpCacheAfterWrite(calendarUrl)
@@ -1194,7 +1241,7 @@ export async function updateEvent(
         'Update'
       )
       assertWriteOk(res, 'Update')
-      return { result: writeResultFromResponse(res, raw.url), data: iCalString }
+      return { result: writeResultFromResponse(res, raw.url, calendarUrl), data: iCalString }
     })
     await refreshStoredObjectAfterWrite(client, calendarUrl, result.href, data, result.etag)
     bumpCacheAfterWrite(calendarUrl)
@@ -1240,7 +1287,7 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
           'Update occurrence'
         )
         assertWriteOk(res, 'Update occurrence')
-        return writeResultFromResponse(res, raw.url)
+        return writeResultFromResponse(res, raw.url, calendarUrl)
       })
       await refreshStoredObjectAfterWrite(
         client,
@@ -1262,7 +1309,7 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
       'Create occurrence exception'
     )
     assertWriteOk(res, 'Create occurrence exception')
-    const result = writeResultFromResponse(res, href)
+    const result = writeResultFromResponse(res, href, calendarUrl)
     await refreshStoredObjectAfterWrite(
       client,
       calendarUrl,
@@ -1294,12 +1341,13 @@ export async function deleteEvent(
 
     if (!event.href) throw new Error('Missing href for delete')
     const client = await createClient(settings)
-    const stored = getStoredObject(event.href)
+    const stored = lookupStoredObject(event.href, calendarUrl)
+    const objectUrl = stored?.href || absoluteObjectHref(event.href, calendarUrl)
     const deleteOnce = async (etag?: string): Promise<Response> => {
       const res = await withTimeout(
         client.deleteCalendarObject({
           calendarObject: {
-            url: event.href!,
+            url: objectUrl,
             etag
           }
         }),
@@ -1317,6 +1365,7 @@ export async function deleteEvent(
       // Stale etag: retry without If-Match rather than hanging on another REPORT.
       await deleteOnce(undefined)
     }
+    removeStoredObject(objectUrl)
     removeStoredObject(event.href)
     persistObjectStoreNow()
     bumpCacheAfterWrite(calendarUrl)
@@ -1359,7 +1408,7 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
           'Delete occurrence'
         )
         if (res.status !== 404 && res.status !== 410) assertWriteOk(res, 'Delete occurrence')
-        return { result: writeResultFromResponse(res, raw.url), deleted: true }
+        return { result: writeResultFromResponse(res, raw.url, calendarUrl), deleted: true }
       }
 
       const patched = patchMasterIcs(raw.data, {
@@ -1378,7 +1427,7 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
       )
       assertWriteOk(res, 'Delete occurrence')
       return {
-        result: writeResultFromResponse(res, raw.url),
+        result: writeResultFromResponse(res, raw.url, calendarUrl),
         deleted: false,
         patchedData: patched
       }
@@ -1394,12 +1443,14 @@ export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWrit
         if (event.href && event.href !== outcome.result.href) removeStoredObject(event.href)
       } else if (outcome.patchedData) {
         // Write the patched ICS straight to the store — skip a follow-up REPORT.
+        const href = absoluteObjectHref(outcome.result.href, calendarUrl)
         upsertStoredObject({
-          href: outcome.result.href,
+          href,
           etag: normalizeEtag(outcome.result.etag),
           data: outcome.patchedData,
           calendarUrl
         })
+        if (event.href && event.href !== href) removeStoredObject(event.href)
       }
       persistObjectStoreNow()
       bumpCacheAfterWrite(calendarUrl)
