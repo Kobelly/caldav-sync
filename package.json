@@ -1,0 +1,78 @@
+{
+  "name": "caldav-sync",
+  "version": "0.1.0",
+  "description": "Electron CalDAV calendar client with sync, tags, and recurrence",
+  "main": "./out/main/index.js",
+  "author": "Kobe Amerijckx",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Kobelly/caldav-sync.git"
+  },
+  "homepage": "https://github.com/Kobelly/caldav-sync",
+  "bugs": {
+    "url": "https://github.com/Kobelly/caldav-sync/issues"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build && electron-builder --linux AppImage",
+    "build:dir": "electron-vite build && electron-builder --linux AppImage --dir",
+    "preview": "electron-vite preview",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "release": "npm run typecheck && npm run build"
+  },
+  "dependencies": {
+    "electron-store": "^8.2.0",
+    "ical.js": "^2.1.0",
+    "tsdav": "^2.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  },
+  "build": {
+    "appId": "com.kobelly.caldav-sync",
+    "productName": "CalDAV Sync",
+    "executableName": "caldav-sync",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "artifactName": "${name}-${version}-${arch}.${ext}",
+      "icon": "build/icon.png",
+      "category": "Office",
+      "maintainer": "kobe@kobeamerijckx.com",
+      "synopsis": "CalDAV calendar client",
+      "description": "Desktop CalDAV client with month/week views, tags, and write-back sync."
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Kobelly",
+        "repo": "caldav-sync"
+      }
+    ]
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "esbuild@0.21.5": true
+  }
+}

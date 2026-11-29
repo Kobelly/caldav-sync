@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CalDAV Client</title>
+    <link rel="stylesheet" href="./vendor/fontawesome/css/fontawesome.min.css" />
+    <link rel="stylesheet" href="./vendor/fontawesome/css/solid.min.css" />
+    <link rel="stylesheet" href="./vendor/fontawesome/css/regular.min.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="calendar-shell" class="calendar-shell">
+        <aside class="sidebar" id="sidebar">
+          <div class="mini-cal">
+            <div class="mini-cal-nav">
+              <button type="button" id="btn-mini-prev" class="icon-btn sm" aria-label="Previous month">
+                <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+              </button>
+              <div id="mini-month-label" class="mini-cal-label">Month</div>
+              <button type="button" id="btn-mini-next" class="icon-btn sm" aria-label="Next month">
+                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+              </button>
+            </div>
+            <div class="mini-weekdays" id="mini-weekdays"></div>
+            <div class="mini-grid" id="mini-grid"></div>
+          </div>
+
+          <div class="cal-list-section">
+            <div class="cal-list-title">
+              <i class="fa-solid fa-calendar-days" aria-hidden="true"></i>
+              My calendars
+            </div>
+            <div class="cal-list" id="cal-list"></div>
+          </div>
+
+          <div class="tag-list-section">
+            <div class="cal-list-title" title="Drag tags to set priority">
+              <i class="fa-solid fa-tags" aria-hidden="true"></i>
+              Tags
+              <span class="cal-list-hint">priority</span>
+            </div>
+            <div class="tag-list" id="tag-list">
+              <div class="cal-list-empty">No tags yet</div>
+            </div>
+          </div>
+        </aside>
+
+        <div class="main-pane">
+          <header class="topbar">
+            <div class="month-nav">
+              <button
+                type="button"
+                id="btn-menu"
+                class="icon-btn"
+                aria-label="Toggle sidebar"
+                title="Toggle sidebar"
+                aria-controls="sidebar"
+                aria-expanded="true"
+              >
+                <i class="fa-solid fa-bars" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-prev" class="icon-btn" aria-label="Previous">
+                <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-next" class="icon-btn" aria-label="Next">
+                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-today" class="text-btn">Today</button>
+            </div>
+            <div class="view-chooser" id="view-chooser" role="tablist" aria-label="Calendar view">
+              <button type="button" role="tab" data-view="day" aria-selected="false">Day</button>
+              <button type="button" role="tab" data-view="workweek" aria-selected="false">Work week</button>
+              <button type="button" role="tab" data-view="week" aria-selected="false">Week</button>
+              <button type="button" role="tab" data-view="month" aria-selected="true" class="active">
+                Month
+              </button>
+            </div>
+            <div class="actions">
+              <div class="search-box hidden" id="search-box">
+                <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                <input
+                  id="search-input"
+                  type="search"
+                  placeholder="Search title, tag, location…"
+                  aria-label="Search events"
+                />
+                <button type="button" id="btn-search-clear" class="icon-btn sm" aria-label="Clear search" title="Clear">
+                  <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+              </div>
+              <div class="sync-cluster" aria-live="polite">
+                <div id="sync-status" class="sync-status hidden" hidden>
+                  <i class="fa-solid fa-spinner fa-spin sync-status-icon" aria-hidden="true"></i>
+                  <span id="sync-status-text" class="sync-status-text"></span>
+                </div>
+                <button type="button" id="btn-refresh" class="icon-btn" aria-label="Refresh" title="Refresh">
+                  <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
+                </button>
+              </div>
+              <button type="button" id="btn-search" class="icon-btn" aria-label="Search" title="Search (/)">
+                <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-export" class="icon-btn" aria-label="Export" title="Export ICS">
+                <i class="fa-solid fa-file-export" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-add" class="fab" aria-label="Add" title="Add event">
+                <i class="fa-solid fa-plus" aria-hidden="true"></i>
+              </button>
+              <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings" title="Settings">
+                <i class="fa-solid fa-gear" aria-hidden="true"></i>
+              </button>
+            </div>
+          </header>
+
+          <div id="error-banner" class="banner error hidden" role="alert"></div>
+
+          <main class="calendar-wrap">
+            <section id="month-view" class="view-panel" data-panel="month">
+              <div class="weekday-row" id="weekday-row"></div>
+              <div class="month-grid" id="month-grid"></div>
+            </section>
+            <section id="range-view" class="view-panel hidden" data-panel="range" hidden>
+              <div class="time-view">
+                <div class="time-view-header" id="range-header"></div>
+                <div class="time-view-allday" id="range-allday"></div>
+                <div class="time-view-scroll" id="range-scroll">
+                  <div class="time-view-body" id="range-grid"></div>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+
+      <section id="settings-page" class="settings-page hidden" aria-hidden="true" hidden>
+        <aside class="settings-nav" aria-label="Settings categories">
+          <div class="settings-nav-top">
+            <button type="button" id="btn-close-settings" class="text-btn settings-back">
+              <i class="fa-solid fa-arrow-left" aria-hidden="true"></i>
+              Back
+            </button>
+            <div class="settings-nav-title">Settings</div>
+          </div>
+          <nav class="settings-nav-list" id="settings-nav">
+            <button type="button" class="settings-nav-item active" data-settings-section="settings-appearance">
+              <i class="fa-solid fa-palette" aria-hidden="true"></i>
+              Appearance
+            </button>
+            <button type="button" class="settings-nav-item" data-settings-section="settings-tags">
+              <i class="fa-solid fa-tags" aria-hidden="true"></i>
+              Tags
+            </button>
+            <button type="button" class="settings-nav-item" data-settings-section="settings-schedule">
+              <i class="fa-solid fa-business-time" aria-hidden="true"></i>
+              Working hours
+            </button>
+            <button type="button" class="settings-nav-item" data-settings-section="settings-account">
+              <i class="fa-solid fa-cloud" aria-hidden="true"></i>
+              Account
+            </button>
+          </nav>
+        </aside>
+
+        <div class="settings-main">
+          <header class="settings-main-header">
+            <h1>Settings</h1>
+            <p class="settings-main-sub">Appearance, tags, schedule, and CalDAV connection</p>
+          </header>
+          <div class="settings-scroll" id="settings-scroll">
+            <form id="settings-form" class="settings-form">
+              <section class="settings-section" id="settings-appearance">
+                <h2>Appearance</h2>
+                <p class="settings-section-desc">Choose how the calendar looks.</p>
+                <fieldset class="theme-fieldset">
+                  <legend>Theme</legend>
+                  <div class="theme-toggle" role="radiogroup" aria-label="Theme">
+                    <label class="theme-option">
+                      <input type="radio" name="theme" value="light" id="theme-light" checked />
+                      <span><i class="fa-solid fa-sun" aria-hidden="true"></i> Light</span>
+                    </label>
+                    <label class="theme-option">
+                      <input type="radio" name="theme" value="dark" id="theme-dark" />
+                      <span><i class="fa-solid fa-moon" aria-hidden="true"></i> Dark</span>
+                    </label>
+                  </div>
+                </fieldset>
+              </section>
+
+              <section class="settings-section" id="settings-tags">
+                <h2>Tags</h2>
+                <p class="settings-section-desc">
+                  Colors for categories from your calendar. Uncheck <em>Show</em> to hide a tag’s
+                  color and sidebar filter — events stay on the calendar.
+                </p>
+                <div id="settings-tag-list" class="settings-tag-list"></div>
+              </section>
+
+              <section class="settings-section" id="settings-schedule">
+                <h2>Working hours</h2>
+                <p class="settings-section-desc">
+                  Non-working times and days are shaded darker in the calendar.
+                </p>
+                <fieldset class="theme-fieldset work-hours-fieldset">
+                  <legend>Hours</legend>
+                  <div class="work-hours-row">
+                    <label>
+                      <span class="field-label">From</span>
+                      <select id="workDayStart" name="workDayStart" aria-label="Work day start"></select>
+                    </label>
+                    <label>
+                      <span class="field-label">To</span>
+                      <select id="workDayEnd" name="workDayEnd" aria-label="Work day end"></select>
+                    </label>
+                  </div>
+                </fieldset>
+                <fieldset class="theme-fieldset">
+                  <legend>Working days</legend>
+                  <div class="work-days" id="work-days" role="group" aria-label="Working days"></div>
+                </fieldset>
+              </section>
+
+              <section class="settings-section" id="settings-account">
+                <h2>Account</h2>
+                <p class="settings-section-desc">Connect to your CalDAV server and pick a calendar.</p>
+                <div class="settings-fields">
+                  <label>
+                    <span class="field-label"
+                      ><i class="fa-solid fa-server" aria-hidden="true"></i> Server URL</span
+                    >
+                    <input
+                      id="serverUrl"
+                      name="serverUrl"
+                      type="url"
+                      placeholder="https://caldav.kobelly.be/"
+                      autocomplete="url"
+                    />
+                  </label>
+                  <label>
+                    <span class="field-label"
+                      ><i class="fa-solid fa-user" aria-hidden="true"></i> Username</span
+                    >
+                    <input id="username" name="username" type="text" autocomplete="username" />
+                  </label>
+                  <label>
+                    <span class="field-label"
+                      ><i class="fa-solid fa-key" aria-hidden="true"></i> Password</span
+                    >
+                    <input
+                      id="password"
+                      name="password"
+                      type="password"
+                      autocomplete="current-password"
+                    />
+                  </label>
+                  <label>
+                    <span class="field-label"
+                      ><i class="fa-solid fa-calendar" aria-hidden="true"></i> Calendar</span
+                    >
+                    <select id="calendarUrl" name="calendarUrl">
+                      <option value="">Connect to list calendars…</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="settings-actions">
+                  <button type="button" id="btn-test" class="text-btn">
+                    <i class="fa-solid fa-plug" aria-hidden="true"></i>
+                    Test / List calendars
+                  </button>
+                  <button type="submit" id="btn-save" class="primary-btn">
+                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
+                    Save
+                  </button>
+                </div>
+              </section>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <div
+        id="event-context-menu"
+        class="event-context-menu hidden"
+        role="menu"
+        aria-label="Event"
+        aria-hidden="true"
+        hidden
+      >
+        <div class="ctx-header">
+          <div class="ctx-title" id="ctx-event-title"></div>
+          <div class="ctx-subtitle" id="ctx-event-subtitle"></div>
+        </div>
+        <div class="ctx-actions" id="event-context-actions" role="group"></div>
+        <div class="ctx-sep" role="separator"></div>
+        <div class="ctx-section-label">Tags</div>
+        <div class="ctx-tags" id="event-context-tags" role="group" aria-label="Tags"></div>
+      </div>
+
+      <div
+        id="app-prompt"
+        class="event-detail app-prompt hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="app-prompt-title"
+        aria-describedby="app-prompt-msg"
+        aria-hidden="true"
+        hidden
+      >
+        <div class="event-detail-card app-prompt-card" role="document">
+          <div class="event-detail-header">
+            <h2 id="app-prompt-title">Confirm</h2>
+            <button type="button" id="btn-app-prompt-close" class="icon-btn sm" aria-label="Cancel">
+              <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+          </div>
+          <p id="app-prompt-msg" class="app-prompt-msg"></p>
+          <div class="app-prompt-actions" id="app-prompt-actions"></div>
+        </div>
+      </div>
+
+      <div
+        id="event-detail"
+        class="event-detail hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="event-detail-title"
+        aria-hidden="true"
+        hidden
+      >
+        <div class="event-detail-card" role="document">
+          <div class="event-detail-header">
+            <h2 id="event-detail-title">Event</h2>
+            <button type="button" id="btn-close-detail" class="icon-btn sm" aria-label="Close">
+              <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+          </div>
+          <form id="event-detail-form" class="event-detail-form">
+            <label>
+              <span class="field-label">Title</span>
+              <input id="detail-summary" name="summary" type="text" />
+            </label>
+            <div class="event-detail-row">
+              <label>
+                <span class="field-label">Start</span>
+                <input id="detail-start" name="start" type="datetime-local" />
+              </label>
+              <label>
+                <span class="field-label">End</span>
+                <input id="detail-end" name="end" type="datetime-local" />
+              </label>
+            </div>
+            <label class="event-detail-check">
+              <input id="detail-allday" name="allDay" type="checkbox" />
+              <span>All day</span>
+            </label>
+            <div id="detail-recurring-badge" class="detail-recurring-badge hidden">
+              <i class="fa-solid fa-repeat" aria-hidden="true"></i>
+              <span>Recurring event</span>
+            </div>
+            <label>
+              <span class="field-label">Location</span>
+              <input id="detail-location" name="location" type="text" />
+            </label>
+            <label>
+              <span class="field-label">Description</span>
+              <textarea id="detail-description" name="description" rows="4"></textarea>
+            </label>
+            <div class="event-detail-meta">
+              <div class="field-label">Tags</div>
+              <div id="detail-tags" class="event-detail-tags"></div>
+            </div>
+            <div class="event-detail-meta">
+              <div class="field-label">Reminders</div>
+              <div id="detail-alarms" class="event-detail-alarms"></div>
+            </div>
+            <div class="settings-actions detail-actions">
+              <button type="button" id="btn-delete-detail" class="danger-btn">
+                <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                Delete
+              </button>
+              <button type="submit" class="primary-btn">
+                <i class="fa-solid fa-check" aria-hidden="true"></i>
+                Save
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

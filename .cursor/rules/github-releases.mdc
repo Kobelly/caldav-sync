@@ -1,0 +1,34 @@
+---
+description: Publish GitHub releases with AppImages when meaningful milestones land
+alwaysApply: true
+---
+
+# GitHub releases (Kobelly/caldav-sync)
+
+Remote: `https://github.com/Kobelly/caldav-sync`  
+CachyOS Package Installer tracks **GitHub Releases** AppImage assets (via “From GitHub…” or a linked project). Dragging a lone `.AppImage` only installs locally — updates require the GitHub project link.
+
+## When to publish
+
+Ship a release after a **user-visible milestone**, not every commit:
+
+- First publish / installable AppImage
+- Sync, CRUD, recurrence, or UX behavior users rely on
+- Packaging fixes (icon, menu, updater discovery)
+- Version bumps the user asked for
+
+Skip for WIP, refactors-only, or untested breakage.
+
+## How to publish
+
+1. Bump `version` in `package.json` (semver).
+2. `npm run typecheck` and `npm run build` (AppImage → `release/`).
+3. Commit + push `main` to `github` (`Kobelly/caldav-sync`).
+4. Create a GitHub Release with tag `vX.Y.Z` and attach the `.AppImage` (and checksum if easy).
+5. Prefer a stable, glob-friendly artifact name (`caldav-sync-*-x86_64.AppImage`).
+
+Use `gh release create` when the CLI is available. Do not force-push release tags.
+
+## CachyOS note
+
+Users should add the app with **From GitHub…** → `https://github.com/Kobelly/caldav-sync` so newer releases show as updates. Document that path in the README when release flow changes.

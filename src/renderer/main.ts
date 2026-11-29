@@ -1,0 +1,3271 @@
+import type {
+  CalendarEvent,
+  CalendarInfo,
+  CaldavSettings,
+  CalendarSyncResult,
+  CaldavWriteResult,
+  RecurrenceEditScope,
+  ThemeMode,
+  WeekdayIndex
+} from '../shared/types'
+import {
+  DEFAULT_TAG_COLORS,
+  DEFAULT_WORK_DAYS,
+  DEFAULT_WORK_DAY_END,
+  DEFAULT_WORK_DAY_START,
+  WORK_TIME_STEP_MINUTES
+} from '../shared/types'
+import { seedEventsForRange } from '../shared/seed-events'
+import { eventToIcs, eventsToIcs, isRecurrenceInstance } from '../shared/ics-export'
+
+const MAX_VISIBLE_EVENTS = 3
+const CAL_COLORS = ['#60a5fa', '#f472b6', '#34d399', '#a78bfa', '#fb923c']
+const BROWSER_STORE_KEY = 'caldav-client-browser-settings'
+const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+const AUTO_REFRESH_MS = 5 * 60 * 1000
+
+function normalizeWorkDays(raw: unknown): WeekdayIndex[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_WORK_DAYS]
+  const days = raw
+    .map((d) => Number(d))
+    .filter((d): d is WeekdayIndex => Number.isInteger(d) && d >= 0 && d <= 6)
+  return days.length > 0 ? [...new Set(days)].sort((a, b) => a - b) : [...DEFAULT_WORK_DAYS]
+}
+
+/** Accepts legacy hour values (0–24) or minutes; snaps to 30-min steps. */
+function normalizeWorkMinutes(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  const minutes = n >= 0 && n <= 24 ? n * 60 : n
+  const snapped = Math.round(minutes / WORK_TIME_STEP_MINUTES) * WORK_TIME_STEP_MINUTES
+  return Math.min(max, Math.max(min, snapped))
+}
+
+function normalizeEnabledCalendars(raw: unknown, fallbackUrl = ''): string[] {
+  if (!Array.isArray(raw)) return fallbackUrl ? [fallbackUrl] : []
+  const urls = raw
+    .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    .map((u) => u.trim())
+  return [...new Set(urls)]
+}
+
+const defaultSettings = (): CaldavSettings => ({
+  serverUrl: '',
+  username: '',
+  password: '',
+  calendarUrl: '',
+  calendarDisplayName: '',
+  theme: 'light',
+  tagColors: {},
+  hiddenTags: [],
+  suppressedTags: [],
+  tagOrder: [],
+  enabledCalendarUrls: [],
+  workDayStart: DEFAULT_WORK_DAY_START,
+  workDayEnd: DEFAULT_WORK_DAY_END,
+  workDays: [...DEFAULT_WORK_DAYS]
+})
+
+function normalizeTagOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const order: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const name = item.trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    order.push(name)
+  }
+  return order
+}
+
+function mergeSettings(raw: Partial<CaldavSettings> | null | undefined): CaldavSettings {
+  const dayMinutes = 24 * 60
+  const workDayStart = normalizeWorkMinutes(
+    raw?.workDayStart,
+    DEFAULT_WORK_DAY_START,
+    0,
+    dayMinutes - WORK_TIME_STEP_MINUTES
+  )
+  let workDayEnd = normalizeWorkMinutes(
+    raw?.workDayEnd,
+    DEFAULT_WORK_DAY_END,
+    WORK_TIME_STEP_MINUTES,
+    dayMinutes
+  )
+  if (workDayEnd <= workDayStart) {
+    workDayEnd = Math.min(dayMinutes, workDayStart + WORK_TIME_STEP_MINUTES)
+  }
+  const calendarUrl = raw?.calendarUrl || ''
+  let enabledCalendarUrls = normalizeEnabledCalendars(raw?.enabledCalendarUrls, calendarUrl)
+  if (enabledCalendarUrls.length === 0 && calendarUrl) enabledCalendarUrls = [calendarUrl]
+  return {
+    ...defaultSettings(),
+    ...raw,
+    tagColors: { ...(raw?.tagColors || {}) },
+    hiddenTags: Array.isArray(raw?.hiddenTags) ? raw.hiddenTags : [],
+    suppressedTags: Array.isArray(raw?.suppressedTags) ? raw.suppressedTags : [],
+    tagOrder: normalizeTagOrder(raw?.tagOrder),
+    enabledCalendarUrls,
+    workDayStart,
+    workDayEnd,
+    workDays: normalizeWorkDays(raw?.workDays)
+  }
+}
+
+/** Electron preload API, or a localStorage stub for browser UI testing. */
+function api() {
+  if (window.caldav) return window.caldav
+
+  return {
+    async getSettings(): Promise<CaldavSettings> {
+      try {
+        const raw = localStorage.getItem(BROWSER_STORE_KEY)
+        return mergeSettings(raw ? JSON.parse(raw) : null)
+      } catch {
+        return defaultSettings()
+      }
+    },
+    async saveSettings(partial: Partial<CaldavSettings>): Promise<CaldavSettings> {
+      const current = await this.getSettings()
+      const next = mergeSettings({
+        ...current,
+        ...partial,
+        tagColors: partial.tagColors !== undefined ? { ...partial.tagColors } : current.tagColors,
+        hiddenTags: partial.hiddenTags !== undefined ? partial.hiddenTags : current.hiddenTags,
+        suppressedTags:
+          partial.suppressedTags !== undefined
+            ? partial.suppressedTags
+            : current.suppressedTags,
+        tagOrder: partial.tagOrder !== undefined ? partial.tagOrder : current.tagOrder,
+        enabledCalendarUrls:
+          partial.enabledCalendarUrls !== undefined
+            ? partial.enabledCalendarUrls
+            : current.enabledCalendarUrls,
+        workDays: partial.workDays !== undefined ? partial.workDays : current.workDays
+      })
+      localStorage.setItem(BROWSER_STORE_KEY, JSON.stringify(next))
+      return next
+    },
+    async listCalendars(): Promise<CalendarInfo[]> {
+      throw new Error('CalDAV needs the Electron app — browser mode is UI-only.')
+    },
+    async testConnection(): Promise<{ ok: true; calendars: CalendarInfo[] }> {
+      throw new Error('CalDAV needs the Electron app — browser mode is UI-only.')
+    },
+    async syncCalendarEvents(_forceRefresh = false): Promise<CalendarSyncResult> {
+      const start = new Date()
+      start.setFullYear(start.getFullYear() - 1, start.getMonth(), 1)
+      const end = new Date()
+      end.setFullYear(end.getFullYear() + 2, end.getMonth() + 1, 1)
+      return {
+        events: seedEventsForRange(start, end),
+        fromCache: false,
+        fetchedAt: Date.now(),
+        rangeStart: start.toISOString(),
+        rangeEnd: end.toISOString()
+      }
+    },
+    async createEvent(event: CalendarEvent): Promise<CaldavWriteResult> {
+      return { href: `local://${event.uid}.ics`, etag: `"local-${Date.now()}"` }
+    },
+    async updateEvent(
+      event: CalendarEvent,
+      _scope: RecurrenceEditScope = 'all'
+    ): Promise<CaldavWriteResult> {
+      return {
+        href: event.href || `local://${event.uid}.ics`,
+        etag: `"local-${Date.now()}"`
+      }
+    },
+    async deleteEvent(_event: CalendarEvent, _scope: RecurrenceEditScope = 'all'): Promise<void> {
+      // browser demo: local-only
+    }
+  }
+}
+
+const weekdayRow = document.getElementById('weekday-row') as HTMLDivElement
+const monthGrid = document.getElementById('month-grid') as HTMLDivElement
+const miniWeekdays = document.getElementById('mini-weekdays') as HTMLDivElement
+const miniGrid = document.getElementById('mini-grid') as HTMLDivElement
+const miniMonthLabel = document.getElementById('mini-month-label') as HTMLDivElement
+const calList = document.getElementById('cal-list') as HTMLDivElement
+const tagList = document.getElementById('tag-list') as HTMLDivElement
+const errorBanner = document.getElementById('error-banner') as HTMLDivElement
+const syncStatus = document.getElementById('sync-status') as HTMLElement
+const syncStatusText = document.getElementById('sync-status-text') as HTMLElement
+const settingsPage = document.getElementById('settings-page') as HTMLElement
+const settingsForm = document.getElementById('settings-form') as HTMLFormElement
+const settingsScroll = document.getElementById('settings-scroll') as HTMLDivElement
+const settingsNav = document.getElementById('settings-nav') as HTMLElement
+const calendarSelect = document.getElementById('calendarUrl') as HTMLSelectElement
+const calendarShell = document.getElementById('calendar-shell') as HTMLElement
+const eventContextMenu = document.getElementById('event-context-menu') as HTMLElement
+const eventContextActions = document.getElementById('event-context-actions') as HTMLElement
+const eventContextTags = document.getElementById('event-context-tags') as HTMLElement
+const ctxEventTitle = document.getElementById('ctx-event-title') as HTMLElement
+const ctxEventSubtitle = document.getElementById('ctx-event-subtitle') as HTMLElement
+const eventDetail = document.getElementById('event-detail') as HTMLElement
+const eventDetailForm = document.getElementById('event-detail-form') as HTMLFormElement
+const btnCloseDetail = document.getElementById('btn-close-detail') as HTMLButtonElement
+const appPrompt = document.getElementById('app-prompt') as HTMLElement
+const appPromptTitle = document.getElementById('app-prompt-title') as HTMLElement
+const appPromptMsg = document.getElementById('app-prompt-msg') as HTMLElement
+const appPromptActions = document.getElementById('app-prompt-actions') as HTMLElement
+const btnAppPromptClose = document.getElementById('btn-app-prompt-close') as HTMLButtonElement
+const searchBox = document.getElementById('search-box') as HTMLElement
+const searchInput = document.getElementById('search-input') as HTMLInputElement
+const btnSearchClear = document.getElementById('btn-search-clear') as HTMLButtonElement
+const btnExport = document.getElementById('btn-export') as HTMLButtonElement
+
+const appRoot = document.getElementById('app') as HTMLElement
+const btnMenu = document.getElementById('btn-menu') as HTMLButtonElement
+const btnPrev = document.getElementById('btn-prev') as HTMLButtonElement
+const btnNext = document.getElementById('btn-next') as HTMLButtonElement
+const btnMiniPrev = document.getElementById('btn-mini-prev') as HTMLButtonElement
+const btnMiniNext = document.getElementById('btn-mini-next') as HTMLButtonElement
+const btnToday = document.getElementById('btn-today') as HTMLButtonElement
+const btnRefresh = document.getElementById('btn-refresh') as HTMLButtonElement
+const btnSearch = document.getElementById('btn-search') as HTMLButtonElement
+const btnAdd = document.getElementById('btn-add') as HTMLButtonElement
+const btnDeleteDetail = document.getElementById('btn-delete-detail') as HTMLButtonElement
+const btnSettings = document.getElementById('btn-settings') as HTMLButtonElement
+const btnCloseSettings = document.getElementById('btn-close-settings') as HTMLButtonElement
+const btnTest = document.getElementById('btn-test') as HTMLButtonElement
+const viewChooser = document.getElementById('view-chooser') as HTMLDivElement
+const monthView = document.getElementById('month-view') as HTMLElement
+const rangeView = document.getElementById('range-view') as HTMLElement
+const rangeHeader = document.getElementById('range-header') as HTMLDivElement
+const rangeAllDay = document.getElementById('range-allday') as HTMLDivElement
+const rangeScroll = document.getElementById('range-scroll') as HTMLDivElement
+const rangeGrid = document.getElementById('range-grid') as HTMLDivElement
+const SIDEBAR_KEY = 'caldav-client-sidebar-collapsed'
+const VIEW_KEY = 'caldav-client-view-mode'
+const SETTINGS_SECTIONS = [
+  'settings-appearance',
+  'settings-tags',
+  'settings-schedule',
+  'settings-account'
+] as const
+const HOUR_HEIGHT_PX = 56
+const DAY_MINUTES = 24 * 60
+const SNAP_MINUTES = 30
+const MIN_DURATION_MINUTES = 30
+/** Same gap for vertical stacking and horizontal side-by-side / column edges */
+const EVENT_MARGIN_PX = 3
+
+type ViewMode = 'day' | 'workweek' | 'week' | 'month'
+type DragMode = 'move' | 'resize-start' | 'resize-end'
+
+type ActiveDrag = {
+  mode: DragMode
+  pointerId: number
+  uid: string
+  dayIndex: number
+  days: Date[]
+  startMin: number
+  endMin: number
+  durationMin: number
+  originClientY: number
+  originClientX: number
+  block: HTMLDivElement
+  sourceCol: HTMLElement
+  columnsEl: HTMLElement
+  guide: HTMLDivElement | null
+  previewStartMin: number
+  previewEndMin: number
+  previewDayIndex: number
+}
+
+let viewYear: number
+let viewMonth: number
+let viewDay: number
+let viewMode: ViewMode = 'month'
+let events: CalendarEvent[] = []
+let knownCalendars: CalendarInfo[] = []
+let settings: CaldavSettings | null = null
+let activeDrag: ActiveDrag | null = null
+let preserveRangeScroll = false
+let searchQuery = ''
+let detailEventUid: string | null = null
+let detailIsNew = false
+let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
+let dragMoved = false
+type AppPromptAction = {
+  id: string
+  label: string
+  kind?: 'primary' | 'danger' | 'secondary'
+  icon?: string
+}
+
+let appPromptResolver: ((value: string | null) => void) | null = null
+const dirtyUids = new Set<string>()
+const pendingUids = new Set<string>()
+
+type WriteJob =
+  | {
+      id: string
+      type: 'create'
+      label: string
+      uid: string
+      event: CalendarEvent
+    }
+  | {
+      id: string
+      type: 'update'
+      label: string
+      uid: string
+      event: CalendarEvent
+      scope: RecurrenceEditScope
+    }
+  | {
+      id: string
+      type: 'delete'
+      label: string
+      uid: string
+      event: CalendarEvent
+      scope: RecurrenceEditScope
+      restore: CalendarEvent[]
+    }
+
+const writeQueue: WriteJob[] = []
+let writePumpRunning = false
+let calendarSyncing = false
+let calendarLoaded = false
+let lastSyncedAt = 0
+let syncInFlight: Promise<void> | null = null
+let statusFlashTimer: ReturnType<typeof setTimeout> | null = null
+let statusFlashMessage: string | null = null
+
+function viewAnchor(): Date {
+  return new Date(viewYear, viewMonth, viewDay)
+}
+
+function setViewAnchor(date: Date): void {
+  viewYear = date.getFullYear()
+  viewMonth = date.getMonth()
+  viewDay = date.getDate()
+}
+
+function startOfWeek(date: Date): Date {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+  const offset = (d.getDay() - startOfWeekOffset() + 7) % 7
+  d.setDate(d.getDate() - offset)
+  return d
+}
+
+function workDaySet(): Set<number> {
+  return new Set(settings?.workDays?.length ? settings.workDays : DEFAULT_WORK_DAYS)
+}
+
+function isWorkDay(day: Date): boolean {
+  return workDaySet().has(day.getDay())
+}
+
+/** Working window in minutes from midnight. */
+function workHours(): { startMin: number; endMin: number } {
+  const startMin = normalizeWorkMinutes(
+    settings?.workDayStart,
+    DEFAULT_WORK_DAY_START,
+    0,
+    DAY_MINUTES - WORK_TIME_STEP_MINUTES
+  )
+  let endMin = normalizeWorkMinutes(
+    settings?.workDayEnd,
+    DEFAULT_WORK_DAY_END,
+    WORK_TIME_STEP_MINUTES,
+    DAY_MINUTES
+  )
+  if (endMin <= startMin) endMin = Math.min(DAY_MINUTES, startMin + WORK_TIME_STEP_MINUTES)
+  return { startMin, endMin }
+}
+
+function daysForCurrentView(): Date[] {
+  const anchor = viewAnchor()
+  if (viewMode === 'day') return [new Date(anchor)]
+  if (viewMode === 'workweek') {
+    const start = startOfWeek(anchor)
+    const week = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(start)
+      d.setDate(start.getDate() + i)
+      return d
+    })
+    const filtered = week.filter((d) => isWorkDay(d))
+    return filtered.length > 0 ? filtered : week.slice(0, 5)
+  }
+  if (viewMode === 'week') {
+    const start = startOfWeek(anchor)
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(start)
+      d.setDate(start.getDate() + i)
+      return d
+    })
+  }
+  return buildGridDays(viewYear, viewMonth)
+}
+
+function formatMinutesOption(totalMinutes: number): string {
+  if (totalMinutes >= DAY_MINUTES) return '24:00'
+  const h = Math.floor(totalMinutes / 60)
+  const m = totalMinutes % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+function populateWorkHourSelects(data: CaldavSettings): void {
+  const startSelect = document.getElementById('workDayStart') as HTMLSelectElement
+  const endSelect = document.getElementById('workDayEnd') as HTMLSelectElement
+  const needsRebuild =
+    startSelect.options.length === 0 ||
+    startSelect.options[1]?.value === '1' ||
+    endSelect.options[0]?.value === '1'
+
+  if (needsRebuild) {
+    startSelect.innerHTML = ''
+    endSelect.innerHTML = ''
+    for (let min = 0; min < DAY_MINUTES; min += WORK_TIME_STEP_MINUTES) {
+      const opt = document.createElement('option')
+      opt.value = String(min)
+      opt.textContent = formatMinutesOption(min)
+      startSelect.appendChild(opt)
+    }
+    for (let min = WORK_TIME_STEP_MINUTES; min <= DAY_MINUTES; min += WORK_TIME_STEP_MINUTES) {
+      const opt = document.createElement('option')
+      opt.value = String(min)
+      opt.textContent = formatMinutesOption(min)
+      endSelect.appendChild(opt)
+    }
+  }
+  startSelect.value = String(data.workDayStart)
+  endSelect.value = String(data.workDayEnd)
+}
+
+function populateWorkDays(data: CaldavSettings): void {
+  const host = document.getElementById('work-days') as HTMLDivElement
+  host.innerHTML = ''
+  const selected = new Set(data.workDays)
+  // Monday-first display
+  const order: WeekdayIndex[] = [1, 2, 3, 4, 5, 6, 0]
+  for (const day of order) {
+    const label = document.createElement('label')
+    label.className = 'work-day-option'
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.name = 'workDays'
+    check.value = String(day)
+    check.checked = selected.has(day)
+    const text = document.createElement('span')
+    text.textContent = WEEKDAY_LABELS[day]
+    label.append(check, text)
+    host.appendChild(label)
+  }
+}
+
+function readWorkSettingsFromForm(): Pick<CaldavSettings, 'workDayStart' | 'workDayEnd' | 'workDays'> {
+  const start = normalizeWorkMinutes(
+    (document.getElementById('workDayStart') as HTMLSelectElement).value,
+    DEFAULT_WORK_DAY_START,
+    0,
+    DAY_MINUTES - WORK_TIME_STEP_MINUTES
+  )
+  let end = normalizeWorkMinutes(
+    (document.getElementById('workDayEnd') as HTMLSelectElement).value,
+    DEFAULT_WORK_DAY_END,
+    WORK_TIME_STEP_MINUTES,
+    DAY_MINUTES
+  )
+  if (end <= start) end = Math.min(DAY_MINUTES, start + WORK_TIME_STEP_MINUTES)
+  const workDays = normalizeWorkDays(
+    [...document.querySelectorAll<HTMLInputElement>('input[name="workDays"]:checked')].map((el) =>
+      Number(el.value)
+    )
+  )
+  return { workDayStart: start, workDayEnd: end, workDays }
+}
+
+function appendOffHoursBands(col: HTMLElement, totalHeight: number, workingDay: boolean): void {
+  if (!workingDay) {
+    const band = document.createElement('div')
+    band.className = 'time-view-off-hours full'
+    band.style.top = '0'
+    band.style.height = `${totalHeight}px`
+    col.appendChild(band)
+    return
+  }
+  const { startMin, endMin } = workHours()
+  if (startMin > 0) {
+    const before = document.createElement('div')
+    before.className = 'time-view-off-hours'
+    before.style.top = '0'
+    before.style.height = `${minutesToPx(startMin, totalHeight)}px`
+    col.appendChild(before)
+  }
+  if (endMin < DAY_MINUTES) {
+    const after = document.createElement('div')
+    after.className = 'time-view-off-hours'
+    after.style.top = `${minutesToPx(endMin, totalHeight)}px`
+    after.style.height = `${minutesToPx(DAY_MINUTES - endMin, totalHeight)}px`
+    col.appendChild(after)
+  }
+}
+
+function startOfWeekOffset(): number {
+  return 1
+}
+
+function weekdayNames(style: 'short' | 'narrow' = 'short'): string[] {
+  const formatter = new Intl.DateTimeFormat(undefined, { weekday: style })
+  const base = new Date(Date.UTC(2024, 0, 1))
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(base)
+    d.setUTCDate(base.getUTCDate() + i)
+    return formatter.format(d)
+  })
+}
+
+function applyTheme(theme: ThemeMode): void {
+  document.documentElement.setAttribute('data-theme', theme)
+  const light = document.getElementById('theme-light') as HTMLInputElement | null
+  const dark = document.getElementById('theme-dark') as HTMLInputElement | null
+  if (light && dark) {
+    light.checked = theme === 'light'
+    dark.checked = theme === 'dark'
+  }
+}
+
+function selectedTheme(): ThemeMode {
+  const checked = settingsForm.querySelector('input[name="theme"]:checked') as HTMLInputElement | null
+  return checked?.value === 'dark' ? 'dark' : 'light'
+}
+
+function setError(message: string | null): void {
+  if (!message) {
+    errorBanner.classList.add('hidden')
+    errorBanner.textContent = ''
+    return
+  }
+  errorBanner.textContent = message
+  errorBanner.classList.remove('hidden')
+}
+
+function hasActiveBackgroundWork(): boolean {
+  return calendarSyncing || writeQueue.length > 0 || writePumpRunning
+}
+
+function updateSyncIndicator(): void {
+  const busy = hasActiveBackgroundWork()
+  btnRefresh.classList.toggle('is-busy', busy)
+
+  let message: string | null = null
+  if (calendarSyncing) {
+    message = calendarLoaded ? 'Syncing calendar…' : 'Loading calendar…'
+  } else if (writeQueue.length > 0) {
+    const head = writeQueue[0]
+    message =
+      writeQueue.length === 1 ? head.label : `${head.label} · ${writeQueue.length} queued`
+  } else if (statusFlashMessage) {
+    message = statusFlashMessage
+  }
+
+  if (!message) {
+    syncStatus.classList.add('hidden')
+    syncStatus.classList.remove('is-idle')
+    syncStatus.setAttribute('hidden', '')
+    syncStatusText.textContent = ''
+    return
+  }
+
+  syncStatusText.textContent = message
+  syncStatus.classList.toggle('is-idle', !busy && Boolean(statusFlashMessage))
+  syncStatus.classList.remove('hidden')
+  syncStatus.removeAttribute('hidden')
+}
+
+/** Brief non-blocking note next to refresh (never a banner). */
+function setStatus(message: string | null): void {
+  if (statusFlashTimer) {
+    clearTimeout(statusFlashTimer)
+    statusFlashTimer = null
+  }
+  statusFlashMessage = message
+  updateSyncIndicator()
+  if (!message) return
+  statusFlashTimer = setTimeout(() => {
+    statusFlashMessage = null
+    statusFlashTimer = null
+    updateSyncIndicator()
+  }, 2200)
+}
+
+function enqueueWrite(
+  job:
+    | (Omit<Extract<WriteJob, { type: 'create' }>, 'id'> & { id?: string })
+    | (Omit<Extract<WriteJob, { type: 'update' }>, 'id'> & { id?: string })
+    | (Omit<Extract<WriteJob, { type: 'delete' }>, 'id'> & { id?: string })
+): void {
+  const full = {
+    ...job,
+    id: job.id || `${job.type}-${job.uid}-${Date.now()}`
+  } as WriteJob
+  writeQueue.push(full)
+  pendingUids.add(job.uid)
+  updateSyncIndicator()
+  void pumpWriteQueue()
+}
+
+async function pumpWriteQueue(): Promise<void> {
+  if (writePumpRunning) return
+  writePumpRunning = true
+  updateSyncIndicator()
+
+  while (writeQueue.length > 0) {
+    const job = writeQueue[0]
+    updateSyncIndicator()
+    try {
+      if (job.type === 'create') {
+        const result = await api().createEvent(job.event)
+        applyWriteResult(job.uid, result)
+      } else if (job.type === 'update') {
+        const result = await api().updateEvent(job.event, job.scope)
+        applyWriteResult(job.uid, result)
+      } else {
+        await api().deleteEvent(job.event, job.scope)
+        clearDirty(job.uid)
+      }
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      if (job.type === 'delete') {
+        for (const ev of job.restore) {
+          if (!events.some((e) => e.uid === ev.uid)) events.push(ev)
+        }
+        events.sort((a, b) => a.start.localeCompare(b.start))
+        markDirty(job.uid)
+        preserveRangeScroll = true
+        renderCalendar()
+      }
+      // create/update keep local dirty state already
+    } finally {
+      writeQueue.shift()
+      if (!writeQueue.some((j) => j.uid === job.uid)) pendingUids.delete(job.uid)
+      updateSyncIndicator()
+    }
+  }
+
+  writePumpRunning = false
+  updateSyncIndicator()
+}
+
+function setSettingsNavActive(sectionId: string): void {
+  for (const btn of settingsNav.querySelectorAll('.settings-nav-item')) {
+    const active = btn.getAttribute('data-settings-section') === sectionId
+    btn.classList.toggle('active', active)
+  }
+}
+
+function scrollToSettingsSection(sectionId: string): void {
+  const section = document.getElementById(sectionId)
+  if (!section) return
+  setSettingsNavActive(sectionId)
+  section.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function openSettings(sectionId = 'settings-appearance'): void {
+  closeEventDetail()
+  closeEventContextMenu()
+  appRoot.classList.add('settings-open')
+  settingsPage.classList.remove('hidden')
+  settingsPage.removeAttribute('hidden')
+  settingsPage.setAttribute('aria-hidden', 'false')
+  calendarShell.setAttribute('aria-hidden', 'true')
+  requestAnimationFrame(() => {
+    const section = document.getElementById(sectionId) || document.getElementById('settings-appearance')
+    if (section) {
+      setSettingsNavActive(section.id)
+      settingsScroll.scrollTop = Math.max(0, section.offsetTop - 12)
+    }
+  })
+}
+
+function closeSettings(): void {
+  appRoot.classList.remove('settings-open')
+  settingsPage.classList.add('hidden')
+  settingsPage.setAttribute('hidden', '')
+  settingsPage.setAttribute('aria-hidden', 'true')
+  calendarShell.removeAttribute('aria-hidden')
+}
+
+function bindSettingsScrollSpy(): void {
+  const sections = SETTINGS_SECTIONS.map((id) => document.getElementById(id)).filter(
+    (el): el is HTMLElement => Boolean(el)
+  )
+  if (sections.length === 0) return
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const visible = entries
+        .filter((e) => e.isIntersecting)
+        .sort((a, b) => b.intersectionRatio - a.intersectionRatio)
+      if (visible[0]?.target?.id) setSettingsNavActive(visible[0].target.id)
+    },
+    {
+      root: settingsScroll,
+      threshold: [0.2, 0.45, 0.7],
+      rootMargin: '-10% 0px -55% 0px'
+    }
+  )
+  for (const section of sections) observer.observe(section)
+}
+
+function fillSettingsForm(data: CaldavSettings): void {
+  ;(document.getElementById('serverUrl') as HTMLInputElement).value = data.serverUrl
+  ;(document.getElementById('username') as HTMLInputElement).value = data.username
+  ;(document.getElementById('password') as HTMLInputElement).value = data.password
+  applyTheme(data.theme || 'light')
+  populateWorkHourSelects(data)
+  populateWorkDays(data)
+  populateCalendarSelect(
+    data.calendarUrl
+      ? knownCalendars.length
+        ? knownCalendars
+        : [{ url: data.calendarUrl, displayName: data.calendarDisplayName || data.calendarUrl }]
+      : knownCalendars,
+    data.calendarUrl
+  )
+  renderSidebarCalendars()
+  renderSettingsTags()
+}
+
+function populateCalendarSelect(calendars: CalendarInfo[], selectedUrl = ''): void {
+  calendarSelect.innerHTML = ''
+  if (calendars.length === 0) {
+    const opt = document.createElement('option')
+    opt.value = ''
+    opt.textContent = 'Connect to list calendars…'
+    calendarSelect.appendChild(opt)
+    return
+  }
+  for (const cal of calendars) {
+    const opt = document.createElement('option')
+    opt.value = cal.url
+    opt.textContent = cal.displayName
+    if (cal.url === selectedUrl) opt.selected = true
+    calendarSelect.appendChild(opt)
+  }
+}
+
+function enabledCalendarSet(): Set<string> {
+  const urls = settings?.enabledCalendarUrls?.length
+    ? settings.enabledCalendarUrls
+    : settings?.calendarUrl
+      ? [settings.calendarUrl]
+      : []
+  return new Set(urls)
+}
+
+function renderSidebarCalendars(): void {
+  calList.innerHTML = ''
+  const list =
+    knownCalendars.length > 0
+      ? knownCalendars
+      : settings?.calendarUrl
+        ? [{ url: settings.calendarUrl, displayName: settings.calendarDisplayName || 'Calendar' }]
+        : []
+
+  if (list.length === 0) return
+
+  const enabled = enabledCalendarSet()
+
+  list.forEach((cal, index) => {
+    const row = document.createElement('div')
+    row.className = 'cal-item'
+    const isOn = enabled.has(cal.url)
+    if (cal.url === settings?.calendarUrl) row.classList.add('active')
+    if (!isOn) row.classList.add('dimmed')
+
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.checked = isOn
+    check.title = `Show ${cal.displayName}`
+    check.addEventListener('click', (e) => e.stopPropagation())
+    check.addEventListener('change', () => {
+      void toggleCalendarVisibility(cal, check.checked)
+    })
+
+    const dot = document.createElement('span')
+    dot.className = 'cal-dot'
+    dot.style.background = cal.color || CAL_COLORS[index % CAL_COLORS.length]
+
+    const name = document.createElement('span')
+    name.textContent = cal.displayName
+
+    row.append(check, dot, name)
+    row.addEventListener('click', () => {
+      void selectCalendar(cal)
+    })
+    calList.appendChild(row)
+  })
+}
+
+async function toggleCalendarVisibility(cal: CalendarInfo, visible: boolean): Promise<void> {
+  const current = new Set(enabledCalendarSet())
+  if (visible) current.add(cal.url)
+  else current.delete(cal.url)
+  const enabledCalendarUrls = [...current]
+  const patch: Partial<CaldavSettings> = { enabledCalendarUrls }
+  if (visible && !settings?.calendarUrl) {
+    patch.calendarUrl = cal.url
+    patch.calendarDisplayName = cal.displayName
+  }
+  settings = await api().saveSettings(patch)
+  populateCalendarSelect(knownCalendars.length ? knownCalendars : [cal], settings.calendarUrl)
+  renderSidebarCalendars()
+  calendarLoaded = false
+  lastSyncedAt = 0
+  await loadEvents(true)
+}
+
+async function selectCalendar(cal: CalendarInfo): Promise<void> {
+  const enabled = enabledCalendarSet()
+  if (!enabled.has(cal.url)) enabled.add(cal.url)
+  settings = await api().saveSettings({
+    calendarUrl: cal.url,
+    calendarDisplayName: cal.displayName,
+    enabledCalendarUrls: [...enabled]
+  })
+  populateCalendarSelect(knownCalendars.length ? knownCalendars : [cal], cal.url)
+  renderSidebarCalendars()
+  calendarLoaded = false
+  lastSyncedAt = 0
+  await loadEvents(true)
+}
+
+function dayKey(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function localDateFromIso(iso: string): Date {
+  return new Date(iso)
+}
+
+function hiddenTagSet(): Set<string> {
+  return new Set(settings?.hiddenTags || [])
+}
+
+function suppressedTagSet(): Set<string> {
+  return new Set(settings?.suppressedTags || [])
+}
+
+function matchesSearch(ev: CalendarEvent): boolean {
+  const q = searchQuery.trim().toLowerCase()
+  if (!q) return true
+  const hay = [
+    ev.summary,
+    ev.location || '',
+    ev.description || '',
+    ...(ev.categories || [])
+  ]
+    .join(' ')
+    .toLowerCase()
+  return hay.includes(q)
+}
+
+function eventIsVisible(ev: CalendarEvent): boolean {
+  if (!matchesSearch(ev)) return false
+  if (ev.calendarUrl && settings?.enabledCalendarUrls?.length) {
+    if (!enabledCalendarSet().has(ev.calendarUrl)) return false
+  }
+  const cats = ev.categories || []
+  if (cats.length === 0) return true
+  const hidden = hiddenTagSet()
+  return cats.some((tag) => !hidden.has(tag))
+}
+
+function eventsForDay(day: Date): CalendarEvent[] {
+  const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate())
+  const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)
+
+  return events.filter((ev) => {
+    if (!eventIsVisible(ev)) return false
+    const start = localDateFromIso(ev.start)
+    let end = localDateFromIso(ev.end)
+    if (ev.allDay && end.getTime() === start.getTime()) {
+      end = new Date(end.getTime() + 24 * 60 * 60 * 1000)
+    }
+    return start < dayEnd && end > dayStart
+  })
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '')
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean
+  const n = Number.parseInt(full, 16)
+  if (Number.isNaN(n) || full.length !== 6) return `rgba(96, 165, 250, ${alpha})`
+  const r = (n >> 16) & 255
+  const g = (n >> 8) & 255
+  const b = n & 255
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
+}
+
+function colorForTag(tag: string): string {
+  const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
+  return colors[tag] || DEFAULT_TAG_COLORS[tag] || CAL_COLORS[0]
+}
+
+function tagPriorityIndex(tag: string): number {
+  const order = settings?.tagOrder || []
+  const idx = order.indexOf(tag)
+  return idx === -1 ? 10_000 : idx
+}
+
+/** Visual tags for an event (color/dots), highest priority first. */
+function orderedTagsForEvent(ev: CalendarEvent): string[] {
+  const hidden = hiddenTagSet()
+  const suppressed = suppressedTagSet()
+  const cats = (ev.categories || []).filter(
+    (tag) => !hidden.has(tag) && !suppressed.has(tag)
+  )
+  return [...cats].sort((a, b) => {
+    const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
+    return diff !== 0 ? diff : a.localeCompare(b)
+  })
+}
+
+function eventTagBackground(ev: CalendarEvent, alpha: number): string {
+  const tags = orderedTagsForEvent(ev)
+  const color = tags.length > 0 ? colorForTag(tags[0]) : CAL_COLORS[0]
+  return hexToRgba(color, alpha)
+}
+
+/** Primary tag → fill; first other tag → right border accent. */
+function applyEventTagAccent(host: HTMLElement, ev: CalendarEvent): void {
+  const tags = orderedTagsForEvent(ev)
+  const secondary = tags[1]
+  if (secondary) {
+    host.style.borderRight = `3px solid ${colorForTag(secondary)}`
+    host.classList.add('has-secondary-tag')
+  } else {
+    host.style.borderRight = ''
+    host.classList.remove('has-secondary-tag')
+  }
+}
+
+/** Tags present on currently loaded events (CalDAV/demo), not the default palette. */
+function discoveredTags(): string[] {
+  const names = new Set<string>()
+  for (const ev of events) {
+    for (const tag of ev.categories || []) {
+      const name = tag.trim()
+      if (name) names.add(name)
+    }
+  }
+  return [...names].sort((a, b) => {
+    const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
+    return diff !== 0 ? diff : a.localeCompare(b)
+  })
+}
+
+function currentTagOrderList(): string[] {
+  const suppressed = suppressedTagSet()
+  const known = discoveredTags().filter((tag) => !suppressed.has(tag))
+  const knownSet = new Set(known)
+  const saved = settings?.tagOrder?.length ? settings.tagOrder : []
+  const ordered = saved.filter((tag) => knownSet.has(tag))
+  for (const tag of known) {
+    if (!ordered.includes(tag)) ordered.push(tag)
+  }
+  return ordered
+}
+
+/** Settings tag list: only tags present on loaded events (incl. suppressed). */
+function managedTagsForSettings(): string[] {
+  const known = discoveredTags()
+  const knownSet = new Set(known)
+  const saved = settings?.tagOrder?.length ? settings.tagOrder : []
+  const ordered = saved.filter((tag) => knownSet.has(tag))
+  for (const tag of known) {
+    if (!ordered.includes(tag)) ordered.push(tag)
+  }
+  return ordered
+}
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
+function sameStringMap(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ak = Object.keys(a)
+  const bk = Object.keys(b)
+  if (ak.length !== bk.length) return false
+  return ak.every((k) => a[k] === b[k])
+}
+
+/** Drop persisted tag prefs for names that no longer appear on any loaded event. */
+async function pruneTagSettingsToDiscovered(): Promise<void> {
+  if (!settings) return
+  const known = new Set(discoveredTags())
+  const tagOrder = (settings.tagOrder || []).filter((tag) => known.has(tag))
+  const tagColors = Object.fromEntries(
+    Object.entries(settings.tagColors || {}).filter(([tag]) => known.has(tag))
+  )
+  const suppressedTags = (settings.suppressedTags || []).filter((tag) => known.has(tag))
+  const hiddenTags = (settings.hiddenTags || []).filter((tag) => known.has(tag))
+
+  if (
+    sameStringList(tagOrder, settings.tagOrder || []) &&
+    sameStringMap(tagColors, settings.tagColors || {}) &&
+    sameStringList(suppressedTags, settings.suppressedTags || []) &&
+    sameStringList(hiddenTags, settings.hiddenTags || [])
+  ) {
+    return
+  }
+
+  settings = await api().saveSettings({
+    tagOrder,
+    tagColors,
+    suppressedTags,
+    hiddenTags
+  })
+}
+
+let tagDragFrom: string | null = null
+
+function renderSidebarTags(): void {
+  tagList.innerHTML = ''
+  const tags = currentTagOrderList()
+  if (tags.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cal-list-empty'
+    empty.textContent = 'No tags yet'
+    tagList.appendChild(empty)
+    return
+  }
+
+  const hidden = hiddenTagSet()
+  const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
+
+  for (const tag of tags) {
+    const row = document.createElement('div')
+    row.className = 'tag-item'
+    row.dataset.tag = tag
+    row.title = 'Drag the handle to change priority'
+    if (hidden.has(tag)) row.classList.add('dimmed')
+
+    const handle = document.createElement('span')
+    handle.className = 'tag-drag-handle'
+    handle.draggable = true
+    handle.title = 'Drag to change priority'
+    handle.setAttribute('aria-hidden', 'true')
+    handle.innerHTML = '<i class="fa-solid fa-grip-vertical"></i>'
+
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.checked = !hidden.has(tag)
+    check.title = `Show ${tag}`
+    check.addEventListener('change', () => {
+      void toggleTagVisibility(tag, check.checked)
+    })
+
+    const color = document.createElement('input')
+    color.type = 'color'
+    color.dataset.tag = tag
+    color.value = colors[tag] || CAL_COLORS[0]
+    color.title = `Color for ${tag}`
+    color.addEventListener('input', () => {
+      previewTagColor(tag, color.value)
+    })
+    color.addEventListener('change', () => {
+      void commitTagColor(tag, color.value)
+    })
+
+    const name = document.createElement('span')
+    name.className = 'tag-name'
+    name.textContent = tag
+
+    handle.addEventListener('dragstart', (e) => {
+      tagDragFrom = tag
+      row.classList.add('dragging')
+      e.dataTransfer?.setData('text/plain', tag)
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+    })
+    handle.addEventListener('dragend', () => {
+      tagDragFrom = null
+      row.classList.remove('dragging')
+      for (const el of tagList.querySelectorAll('.tag-item')) el.classList.remove('drag-over')
+    })
+    row.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+      row.classList.add('drag-over')
+    })
+    row.addEventListener('dragleave', () => {
+      row.classList.remove('drag-over')
+    })
+    row.addEventListener('drop', (e) => {
+      e.preventDefault()
+      row.classList.remove('drag-over')
+      const from = tagDragFrom || e.dataTransfer?.getData('text/plain')
+      if (!from || from === tag) return
+      void reorderTag(from, tag)
+    })
+
+    row.append(handle, check, color, name)
+    tagList.appendChild(row)
+  }
+}
+
+async function reorderTag(fromTag: string, toTag: string): Promise<void> {
+  const order = currentTagOrderList()
+  const fromIdx = order.indexOf(fromTag)
+  const toIdx = order.indexOf(toTag)
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
+  order.splice(fromIdx, 1)
+  order.splice(toIdx, 0, fromTag)
+  settings = await api().saveSettings({ tagOrder: order })
+  renderSidebarTags()
+  renderCalendar()
+}
+
+async function toggleTagVisibility(tag: string, visible: boolean): Promise<void> {
+  const current = new Set(settings?.hiddenTags || [])
+  if (visible) current.delete(tag)
+  else current.add(tag)
+  settings = await api().saveSettings({ hiddenTags: [...current] })
+  renderSidebarTags()
+  renderCalendar()
+}
+
+/** Live preview while the native color picker is open — never rebuild tag rows. */
+function previewTagColor(tag: string, color: string): void {
+  if (!settings) return
+  settings = {
+    ...settings,
+    tagColors: { ...(settings.tagColors || {}), [tag]: color }
+  }
+  for (const el of document.querySelectorAll<HTMLInputElement>('input[type="color"][data-tag]')) {
+    if (el.dataset.tag !== tag) continue
+    if (el.value.toLowerCase() !== color.toLowerCase()) el.value = color
+  }
+  renderCalendarViews()
+}
+
+async function commitTagColor(tag: string, color: string): Promise<void> {
+  previewTagColor(tag, color)
+  settings = await api().saveSettings({
+    tagColors: { ...(settings?.tagColors || {}), [tag]: color }
+  })
+}
+
+async function toggleTagSuppressed(tag: string, showInUi: boolean): Promise<void> {
+  const suppressed = new Set(settings?.suppressedTags || [])
+  const hidden = new Set(settings?.hiddenTags || [])
+  if (showInUi) {
+    suppressed.delete(tag)
+  } else {
+    suppressed.add(tag)
+    hidden.delete(tag)
+  }
+  settings = await api().saveSettings({
+    suppressedTags: [...suppressed],
+    hiddenTags: [...hidden]
+  })
+  renderSidebarTags()
+  renderSettingsTags()
+  renderCalendar()
+}
+
+function renderSettingsTags(): void {
+  const host = document.getElementById('settings-tag-list') as HTMLDivElement | null
+  if (!host) return
+  host.innerHTML = ''
+  const tags = managedTagsForSettings()
+  if (tags.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cal-list-empty'
+    empty.textContent = 'No tags on loaded events yet'
+    host.appendChild(empty)
+    return
+  }
+
+  const suppressed = suppressedTagSet()
+  const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
+
+  for (const tag of tags) {
+    const row = document.createElement('div')
+    row.className = 'settings-tag-item'
+    if (suppressed.has(tag)) row.classList.add('is-suppressed')
+
+    const color = document.createElement('input')
+    color.type = 'color'
+    color.dataset.tag = tag
+    color.value = colors[tag] || CAL_COLORS[0]
+    color.title = `Color for ${tag}`
+    color.addEventListener('input', () => {
+      previewTagColor(tag, color.value)
+    })
+    color.addEventListener('change', () => {
+      void commitTagColor(tag, color.value)
+    })
+
+    const name = document.createElement('span')
+    name.className = 'settings-tag-name'
+    name.textContent = tag
+
+    const show = document.createElement('label')
+    show.className = 'settings-tag-show'
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.checked = !suppressed.has(tag)
+    check.addEventListener('change', () => {
+      void toggleTagSuppressed(tag, check.checked)
+    })
+    const showLabel = document.createElement('span')
+    showLabel.textContent = 'Show'
+    show.append(check, showLabel)
+
+    row.append(color, name, show)
+    host.appendChild(row)
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function renderWeekdays(): void {
+  weekdayRow.innerHTML = ''
+  for (const name of weekdayNames('short')) {
+    const el = document.createElement('div')
+    el.className = 'weekday'
+    el.textContent = name
+    weekdayRow.appendChild(el)
+  }
+
+  miniWeekdays.innerHTML = ''
+  for (const name of weekdayNames('narrow')) {
+    const el = document.createElement('span')
+    el.textContent = name
+    miniWeekdays.appendChild(el)
+  }
+}
+
+function renderMonthLabel(): void {
+  miniMonthLabel.textContent = new Intl.DateTimeFormat(undefined, {
+    month: 'long',
+    year: 'numeric'
+  }).format(new Date(viewYear, viewMonth, 1))
+}
+
+function buildGridDays(year: number, month: number): Date[] {
+  const first = new Date(year, month, 1)
+  const startOffset = (first.getDay() - startOfWeekOffset() + 7) % 7
+  const gridStart = new Date(year, month, 1 - startOffset)
+  return Array.from({ length: 42 }, (_, i) => {
+    const d = new Date(gridStart)
+    d.setDate(gridStart.getDate() + i)
+    return d
+  })
+}
+
+function renderMiniGrid(): void {
+  miniGrid.innerHTML = ''
+  const todayKey = dayKey(new Date())
+  const selectedKey = dayKey(viewAnchor())
+  for (const day of buildGridDays(viewYear, viewMonth)) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'mini-day'
+    btn.textContent = String(day.getDate())
+    if (day.getMonth() !== viewMonth) btn.classList.add('outside')
+    if (dayKey(day) === todayKey) btn.classList.add('today')
+    if (dayKey(day) === selectedKey) btn.classList.add('selected')
+    if (!isWorkDay(day)) btn.classList.add('off-day')
+    btn.addEventListener('click', () => {
+      setViewAnchor(day)
+      ensureCalendarReady()
+    })
+    miniGrid.appendChild(btn)
+  }
+}
+
+let contextMenuEventUid: string | null = null
+let contextMenuAnchor = { x: 0, y: 0 }
+let ignoreScrollMenuClose = false
+
+function closeEventContextMenu(): void {
+  contextMenuEventUid = null
+  eventContextMenu.classList.add('hidden')
+  eventContextMenu.setAttribute('hidden', '')
+  eventContextMenu.setAttribute('aria-hidden', 'true')
+}
+
+function positionEventContextMenu(x: number, y: number): void {
+  contextMenuAnchor = { x, y }
+  eventContextMenu.classList.remove('hidden')
+  eventContextMenu.removeAttribute('hidden')
+  eventContextMenu.setAttribute('aria-hidden', 'false')
+  const pad = 8
+  const rect = eventContextMenu.getBoundingClientRect()
+  const left = Math.min(Math.max(pad, x), window.innerWidth - rect.width - pad)
+  const top = Math.min(Math.max(pad, y), window.innerHeight - rect.height - pad)
+  eventContextMenu.style.left = `${left}px`
+  eventContextMenu.style.top = `${top}px`
+}
+
+function formatEventContextSubtitle(ev: CalendarEvent): string {
+  const start = localDateFromIso(ev.start)
+  const end = localDateFromIso(ev.end)
+  const dateOpts: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'short', day: 'numeric' }
+  const timeOpts: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hour12: false }
+  const datePart = start.toLocaleDateString(undefined, dateOpts)
+  if (ev.allDay) return `${datePart} · All day`
+  const timePart = `${start.toLocaleTimeString(undefined, timeOpts)} – ${end.toLocaleTimeString(undefined, timeOpts)}`
+  const bits = [datePart, timePart]
+  if (isRecurrenceInstance(ev.uid) || ev.recurrenceId) {
+    bits.push(ev.isException ? 'modified' : 'recurring')
+  }
+  return bits.join(' · ')
+}
+
+function makeContextAction(
+  label: string,
+  iconClass: string,
+  onClick: () => void,
+  opts?: { danger?: boolean; disabled?: boolean }
+): HTMLButtonElement {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = opts?.danger ? 'ctx-item danger' : 'ctx-item'
+  btn.setAttribute('role', 'menuitem')
+  if (opts?.disabled) btn.disabled = true
+
+  const icon = document.createElement('i')
+  icon.className = `${iconClass} ctx-item-icon`
+  icon.setAttribute('aria-hidden', 'true')
+
+  const text = document.createElement('span')
+  text.textContent = label
+
+  btn.append(icon, text)
+  btn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (btn.disabled) return
+    onClick()
+  })
+  return btn
+}
+
+function fillEventContextTags(uid: string, ev: CalendarEvent): void {
+  eventContextTags.innerHTML = ''
+  const tags = currentTagOrderList()
+  if (tags.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'ctx-empty'
+    empty.textContent = 'No tags yet'
+    eventContextTags.appendChild(empty)
+    return
+  }
+
+  const active = new Set(ev.categories || [])
+  for (const tag of tags) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'ctx-tag-item'
+    btn.setAttribute('role', 'menuitemcheckbox')
+    btn.setAttribute('aria-checked', active.has(tag) ? 'true' : 'false')
+    if (active.has(tag)) btn.classList.add('active')
+
+    const check = document.createElement('span')
+    check.className = 'ctx-tag-check'
+    check.setAttribute('aria-hidden', 'true')
+
+    const swatch = document.createElement('span')
+    swatch.className = 'ctx-tag-swatch'
+    swatch.style.background = colorForTag(tag)
+
+    const name = document.createElement('span')
+    name.textContent = tag
+
+    btn.append(check, swatch, name)
+    btn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      toggleEventTag(uid, tag)
+    })
+    eventContextTags.appendChild(btn)
+  }
+}
+
+function fillEventContextMenu(uid: string): void {
+  const ev = events.find((e) => e.uid === uid)
+  if (!ev) {
+    closeEventContextMenu()
+    return
+  }
+
+  ctxEventTitle.textContent = ev.summary || '(No title)'
+  ctxEventSubtitle.textContent = formatEventContextSubtitle(ev)
+
+  eventContextActions.innerHTML = ''
+  eventContextActions.append(
+    makeContextAction('Open', 'fa-solid fa-pen-to-square', () => {
+      closeEventContextMenu()
+      openEventDetail(uid)
+    }),
+    makeContextAction('Duplicate', 'fa-solid fa-copy', () => {
+      void duplicateEventFromMenu(uid)
+    }),
+    makeContextAction('Copy details', 'fa-solid fa-clipboard', () => {
+      void copyEventDetails(uid)
+    }),
+    makeContextAction('Export .ics', 'fa-solid fa-file-export', () => {
+      exportSingleEventIcs(uid)
+    }),
+    makeContextAction(
+      'Delete',
+      'fa-solid fa-trash',
+      () => {
+        void deleteEventFromMenu(uid)
+      },
+      { danger: true }
+    )
+  )
+
+  fillEventContextTags(uid, ev)
+}
+
+function openEventContextMenu(uid: string, clientX: number, clientY: number): void {
+  if (activeDrag) return
+  contextMenuEventUid = uid
+  fillEventContextMenu(uid)
+  eventContextMenu.style.left = '0px'
+  eventContextMenu.style.top = '0px'
+  positionEventContextMenu(clientX, clientY)
+}
+
+function toggleEventTag(uid: string, tag: string): void {
+  const idx = events.findIndex((e) => e.uid === uid)
+  if (idx < 0) return
+  const current = new Set(events[idx].categories || [])
+  if (current.has(tag)) current.delete(tag)
+  else current.add(tag)
+
+  const ordered = currentTagOrderList().filter((name) => current.has(name))
+  for (const name of current) {
+    if (!ordered.includes(name)) ordered.push(name)
+  }
+
+  events[idx] = {
+    ...events[idx],
+    categories: ordered
+  }
+  markDirty(uid)
+  const keepOpen = contextMenuEventUid === uid
+  const anchor = { ...contextMenuAnchor }
+  preserveRangeScroll = true
+  ignoreScrollMenuClose = true
+  renderCalendar()
+  if (keepOpen) {
+    contextMenuEventUid = uid
+    contextMenuAnchor = anchor
+    requestAnimationFrame(() => {
+      fillEventContextMenu(uid)
+      positionEventContextMenu(anchor.x, anchor.y)
+      ignoreScrollMenuClose = false
+    })
+  } else {
+    ignoreScrollMenuClose = false
+  }
+  const scope = isRecurrenceInstance(uid) ? 'this' : 'all'
+  void persistEvent(events[idx], events[idx].href ? 'update' : 'create', scope)
+}
+
+function bindEventContextMenu(el: HTMLElement, uid: string): void {
+  el.dataset.uid = uid
+  el.addEventListener('contextmenu', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    openEventContextMenu(uid, e.clientX, e.clientY)
+  })
+}
+
+async function copyEventDetails(uid: string): Promise<void> {
+  const ev = events.find((e) => e.uid === uid)
+  if (!ev) return
+  const lines = [ev.summary || '(No title)', formatEventContextSubtitle(ev)]
+  if (ev.location) lines.push(ev.location)
+  if (ev.description) lines.push('', ev.description)
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'))
+    closeEventContextMenu()
+    setStatus('Copied event details')
+  } catch {
+    setError('Could not copy to clipboard')
+  }
+}
+
+function exportSingleEventIcs(uid: string): void {
+  const ev = events.find((e) => e.uid === uid)
+  if (!ev) return
+  const ics = eventToIcs(ev)
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  const safeName = (ev.summary || 'event').replace(/[^\w\-]+/g, '_').slice(0, 48)
+  a.download = `${safeName}.ics`
+  a.click()
+  URL.revokeObjectURL(url)
+  closeEventContextMenu()
+  setStatus('Exported event')
+}
+
+async function duplicateEventFromMenu(uid: string): Promise<void> {
+  const src = events.find((e) => e.uid === uid)
+  if (!src) return
+  closeEventContextMenu()
+  const newUid = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const clone: CalendarEvent = {
+    uid: newUid,
+    summary: src.summary ? `${src.summary} (copy)` : '(No title)',
+    start: src.start,
+    end: src.end,
+    allDay: src.allDay,
+    location: src.location,
+    description: src.description,
+    categories: [...(src.categories || [])],
+    calendarUrl: src.calendarUrl || settings?.calendarUrl || undefined,
+    alarms: src.alarms ? src.alarms.map((a) => ({ ...a })) : undefined
+  }
+  events.push(clone)
+  markDirty(newUid)
+  events.sort((a, b) => a.start.localeCompare(b.start))
+  preserveRangeScroll = true
+  persistEvent(clone, 'create', 'all')
+  renderCalendar()
+  openEventDetail(newUid)
+}
+
+async function deleteEventFromMenu(uid: string): Promise<void> {
+  closeEventContextMenu()
+  const deleted = await deleteEventByUid(uid)
+  if (deleted && detailEventUid === uid) closeEventDetail()
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+function toDatetimeLocalValue(iso: string): string {
+  const d = localDateFromIso(iso)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function toDateValue(iso: string): string {
+  const d = localDateFromIso(iso)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+function fromDatetimeLocalValue(value: string): Date {
+  const [datePart, timePart = '00:00'] = value.split('T')
+  const [y, m, d] = datePart.split('-').map(Number)
+  const [hh, mm] = timePart.split(':').map(Number)
+  return new Date(y, m - 1, d, hh || 0, mm || 0, 0, 0)
+}
+
+function fromDateValue(value: string, endOfDay = false): Date {
+  const [y, m, d] = value.split('-').map(Number)
+  if (endOfDay) return new Date(y, m - 1, d + 1, 0, 0, 0, 0)
+  return new Date(y, m - 1, d, 0, 0, 0, 0)
+}
+
+function isLiveCalDav(): boolean {
+  return Boolean(
+    window.caldav &&
+      settings?.serverUrl &&
+      settings?.username &&
+      settings?.password &&
+      settings?.calendarUrl
+  )
+}
+
+function markDirty(uid: string): void {
+  dirtyUids.add(uid)
+}
+
+function clearDirty(uid: string): void {
+  dirtyUids.delete(uid)
+}
+
+function canAutoRefresh(): boolean {
+  if (dirtyUids.size > 0 || pendingUids.size > 0 || writeQueue.length > 0 || writePumpRunning) {
+    return false
+  }
+  if (calendarSyncing) return false
+  if (appRoot.classList.contains('settings-open')) return false
+  if (activeDrag) return false
+  if (!eventContextMenu.classList.contains('hidden')) return false
+  if (!appPrompt.classList.contains('hidden')) return false
+  if (!eventDetail.classList.contains('hidden')) return false
+  if (!settings?.serverUrl || !window.caldav) return false
+  return true
+}
+
+function mergeRemoteWithDirty(remote: CalendarEvent[]): CalendarEvent[] {
+  const localByUid = new Map(events.map((e) => [e.uid, e]))
+  const merged = new Map<string, CalendarEvent>()
+  for (const ev of remote) {
+    if (dirtyUids.has(ev.uid) || pendingUids.has(ev.uid)) {
+      merged.set(ev.uid, localByUid.get(ev.uid) || ev)
+    } else {
+      merged.set(ev.uid, ev)
+    }
+  }
+  for (const uid of dirtyUids) {
+    if (!merged.has(uid)) {
+      const local = localByUid.get(uid)
+      if (local) merged.set(uid, local)
+    }
+  }
+  return [...merged.values()].sort((a, b) => a.start.localeCompare(b.start))
+}
+
+function applyWriteResult(uid: string, result: CaldavWriteResult): void {
+  const idx = events.findIndex((e) => e.uid === uid)
+  if (idx < 0) return
+  events[idx] = {
+    ...events[idx],
+    href: result.href,
+    etag: result.etag
+  }
+  clearDirty(uid)
+}
+
+function closeAppPrompt(result: string | null): void {
+  appPrompt.classList.add('hidden')
+  appPrompt.setAttribute('hidden', '')
+  appPrompt.setAttribute('aria-hidden', 'true')
+  appPromptActions.innerHTML = ''
+  const resolve = appPromptResolver
+  appPromptResolver = null
+  resolve?.(result)
+}
+
+function showAppPrompt(opts: {
+  title: string
+  message: string
+  actions: AppPromptAction[]
+}): Promise<string | null> {
+  if (appPromptResolver) closeAppPrompt(null)
+
+  appPromptTitle.textContent = opts.title
+  appPromptMsg.textContent = opts.message
+  appPromptActions.innerHTML = ''
+
+  for (const action of opts.actions) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.dataset.promptAction = action.id
+    if (action.kind === 'danger') btn.className = 'danger-btn'
+    else if (action.kind === 'secondary') btn.className = 'text-btn'
+    else btn.className = 'primary-btn'
+
+    if (action.icon) {
+      const icon = document.createElement('i')
+      icon.className = action.icon
+      icon.setAttribute('aria-hidden', 'true')
+      btn.appendChild(icon)
+    }
+    const label = document.createElement('span')
+    label.textContent = action.label
+    btn.appendChild(label)
+    btn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      closeAppPrompt(action.id)
+    })
+    appPromptActions.appendChild(btn)
+  }
+
+  appPrompt.classList.remove('hidden')
+  appPrompt.removeAttribute('hidden')
+  appPrompt.setAttribute('aria-hidden', 'false')
+
+  const focusBtn =
+    (appPromptActions.querySelector('.primary-btn, .danger-btn') as HTMLButtonElement | null) ||
+    (appPromptActions.querySelector('button') as HTMLButtonElement | null)
+  requestAnimationFrame(() => focusBtn?.focus())
+
+  return new Promise((resolve) => {
+    appPromptResolver = resolve
+  })
+}
+
+async function askConfirm(opts: {
+  title: string
+  message: string
+  confirmLabel?: string
+  cancelLabel?: string
+  danger?: boolean
+}): Promise<boolean> {
+  const result = await showAppPrompt({
+    title: opts.title,
+    message: opts.message,
+    actions: [
+      {
+        id: 'confirm',
+        label: opts.confirmLabel || 'Confirm',
+        kind: opts.danger ? 'danger' : 'primary',
+        icon: opts.danger ? 'fa-solid fa-trash' : undefined
+      },
+      {
+        id: 'cancel',
+        label: opts.cancelLabel || 'Cancel',
+        kind: 'secondary'
+      }
+    ]
+  })
+  return result === 'confirm'
+}
+
+function askRecurrenceScope(
+  action: 'edit' | 'move' | 'delete'
+): Promise<RecurrenceEditScope | null> {
+  const copy = {
+    edit: {
+      title: 'Edit recurring event',
+      message: 'Save changes for this occurrence only, or for all events in the series?'
+    },
+    move: {
+      title: 'Move recurring event',
+      message: 'Move this occurrence only, or all events in the series?'
+    },
+    delete: {
+      title: 'Delete recurring event',
+      message: 'Delete this occurrence only, or the entire series?'
+    }
+  }[action]
+
+  return showAppPrompt({
+    title: copy.title,
+    message: copy.message,
+    actions: [
+      {
+        id: 'this',
+        label: 'This event only',
+        kind: action === 'delete' ? 'danger' : 'primary',
+        icon: 'fa-solid fa-calendar-day'
+      },
+      {
+        id: 'all',
+        label: action === 'delete' ? 'Entire series' : 'All events in series',
+        kind: action === 'delete' ? 'danger' : 'secondary',
+        icon: 'fa-solid fa-calendar-days'
+      },
+      {
+        id: 'cancel',
+        label: 'Cancel',
+        kind: 'secondary'
+      }
+    ]
+  }).then((result) => {
+    if (result === 'this' || result === 'all') return result
+    return null
+  })
+}
+
+function persistEvent(
+  event: CalendarEvent,
+  mode: 'create' | 'update',
+  scope: RecurrenceEditScope = 'all'
+): boolean {
+  markDirty(event.uid)
+  if (!isLiveCalDav()) {
+    clearDirty(event.uid)
+    setStatus('Saved locally')
+    return true
+  }
+
+  // Coalesce earlier unsynced writes for the same event
+  for (let i = writeQueue.length - 1; i >= 0; i--) {
+    const job = writeQueue[i]
+    if (job.uid === event.uid && job.type !== 'delete') writeQueue.splice(i, 1)
+  }
+
+  const snapshot = { ...event, categories: [...(event.categories || [])] }
+  if (mode === 'create') {
+    enqueueWrite({
+      type: 'create',
+      label: 'Creating event…',
+      uid: event.uid,
+      event: snapshot
+    })
+  } else {
+    enqueueWrite({
+      type: 'update',
+      label: 'Saving event…',
+      uid: event.uid,
+      event: snapshot,
+      scope
+    })
+  }
+  return true
+}
+
+function syncDetailTimeInputs(allDay: boolean): void {
+  const startInput = document.getElementById('detail-start') as HTMLInputElement
+  const endInput = document.getElementById('detail-end') as HTMLInputElement
+  const startVal = startInput.value
+  const endVal = endInput.value
+  if (allDay) {
+    startInput.type = 'date'
+    endInput.type = 'date'
+    startInput.value = startVal.includes('T') ? startVal.slice(0, 10) : startVal
+    endInput.value = endVal.includes('T') ? endVal.slice(0, 10) : endVal
+  } else {
+    startInput.type = 'datetime-local'
+    endInput.type = 'datetime-local'
+    if (!startVal.includes('T')) startInput.value = `${startVal}T09:00`
+    if (!endVal.includes('T')) endInput.value = `${endVal}T09:30`
+  }
+}
+
+function readDetailTimes(allDay: boolean): { start: Date; end: Date } {
+  const startVal = (document.getElementById('detail-start') as HTMLInputElement).value
+  const endVal = (document.getElementById('detail-end') as HTMLInputElement).value
+  if (allDay) {
+    const start = fromDateValue(startVal, false)
+    let end = fromDateValue(endVal || startVal, true)
+    if (end <= start) end = fromDateValue(startVal, true)
+    return { start, end }
+  }
+  const start = fromDatetimeLocalValue(startVal)
+  let end = fromDatetimeLocalValue(endVal)
+  if (end <= start) end = new Date(start.getTime() + 30 * 60 * 1000)
+  return { start, end }
+}
+
+function fillDetailTagsAndAlarms(ev: CalendarEvent): void {
+  const tagsHost = document.getElementById('detail-tags') as HTMLDivElement
+  tagsHost.innerHTML = ''
+  const tags = orderedTagsForEvent(ev)
+  if (tags.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'event-detail-empty'
+    empty.textContent = 'No tags — right-click event to add'
+    tagsHost.appendChild(empty)
+  } else {
+    for (const tag of tags) {
+      const chip = document.createElement('span')
+      chip.className = 'event-detail-tag'
+      const swatch = document.createElement('span')
+      swatch.className = 'swatch'
+      swatch.style.background = colorForTag(tag)
+      chip.append(swatch, document.createTextNode(tag))
+      tagsHost.appendChild(chip)
+    }
+  }
+
+  const alarmsHost = document.getElementById('detail-alarms') as HTMLDivElement
+  alarmsHost.innerHTML = ''
+  const alarms = ev.alarms || []
+  if (alarms.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'event-detail-empty'
+    empty.textContent = 'No reminders'
+    alarmsHost.appendChild(empty)
+  } else {
+    for (const alarm of alarms) {
+      const row = document.createElement('div')
+      row.className = 'event-detail-alarm'
+      row.textContent = alarm.description
+        ? `${alarm.trigger} — ${alarm.description}`
+        : alarm.trigger
+      alarmsHost.appendChild(row)
+    }
+  }
+}
+
+function closeEventDetail(): void {
+  if (detailIsNew && detailEventUid) {
+    const idx = events.findIndex((e) => e.uid === detailEventUid)
+    if (idx >= 0 && !events[idx].href) {
+      clearDirty(detailEventUid)
+      events.splice(idx, 1)
+      preserveRangeScroll = true
+      renderCalendar()
+    }
+  }
+  detailEventUid = null
+  detailIsNew = false
+  eventDetail.classList.add('hidden')
+  eventDetail.setAttribute('hidden', '')
+  eventDetail.setAttribute('aria-hidden', 'true')
+}
+
+function openEventDetail(uid: string): void {
+  const ev = events.find((e) => e.uid === uid)
+  if (!ev) return
+  closeEventContextMenu()
+  detailEventUid = uid
+  detailIsNew = false
+
+  const title = document.getElementById('event-detail-title') as HTMLElement
+  title.textContent = 'Event'
+  ;(document.getElementById('detail-summary') as HTMLInputElement).value = ev.summary
+  ;(document.getElementById('detail-allday') as HTMLInputElement).checked = ev.allDay
+  syncDetailTimeInputs(ev.allDay)
+  const startInput = document.getElementById('detail-start') as HTMLInputElement
+  const endInput = document.getElementById('detail-end') as HTMLInputElement
+  if (ev.allDay) {
+    startInput.value = toDateValue(ev.start)
+    endInput.value = toDateValue(
+      new Date(localDateFromIso(ev.end).getTime() - 24 * 60 * 60 * 1000).toISOString()
+    )
+  } else {
+    startInput.value = toDatetimeLocalValue(ev.start)
+    endInput.value = toDatetimeLocalValue(ev.end)
+  }
+  ;(document.getElementById('detail-location') as HTMLInputElement).value = ev.location || ''
+  ;(document.getElementById('detail-description') as HTMLTextAreaElement).value =
+    ev.description || ''
+
+  const badge = document.getElementById('detail-recurring-badge') as HTMLElement
+  const recurring = isRecurrenceInstance(uid) || Boolean(ev.recurrenceId)
+  badge.classList.toggle('hidden', !recurring)
+  if (ev.isException) {
+    badge.querySelector('span')!.textContent = 'Modified occurrence'
+  } else if (recurring) {
+    badge.querySelector('span')!.textContent = 'Recurring event'
+  }
+
+  btnDeleteDetail.classList.toggle('hidden', detailIsNew)
+  fillDetailTagsAndAlarms(ev)
+
+  eventDetail.classList.remove('hidden')
+  eventDetail.removeAttribute('hidden')
+  eventDetail.setAttribute('aria-hidden', 'false')
+}
+
+function openCreateEventDetail(start: Date, end: Date): void {
+  closeEventContextMenu()
+  const uid = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const ev: CalendarEvent = {
+    uid,
+    summary: '',
+    start: start.toISOString(),
+    end: end.toISOString(),
+    allDay: false,
+    categories: [],
+    calendarUrl: settings?.calendarUrl || undefined
+  }
+  events.push(ev)
+  markDirty(uid)
+  detailEventUid = uid
+  detailIsNew = true
+
+  const title = document.getElementById('event-detail-title') as HTMLElement
+  title.textContent = 'New event'
+  ;(document.getElementById('detail-summary') as HTMLInputElement).value = ''
+  ;(document.getElementById('detail-allday') as HTMLInputElement).checked = false
+  syncDetailTimeInputs(false)
+  ;(document.getElementById('detail-start') as HTMLInputElement).value = toDatetimeLocalValue(
+    ev.start
+  )
+  ;(document.getElementById('detail-end') as HTMLInputElement).value = toDatetimeLocalValue(ev.end)
+  ;(document.getElementById('detail-location') as HTMLInputElement).value = ''
+  ;(document.getElementById('detail-description') as HTMLTextAreaElement).value = ''
+  ;(document.getElementById('detail-recurring-badge') as HTMLElement).classList.add('hidden')
+  btnDeleteDetail.classList.add('hidden')
+  fillDetailTagsAndAlarms(ev)
+
+  eventDetail.classList.remove('hidden')
+  eventDetail.removeAttribute('hidden')
+  eventDetail.setAttribute('aria-hidden', 'false')
+  ;(document.getElementById('detail-summary') as HTMLInputElement).focus()
+}
+
+async function applyEventDetail(event: Event): Promise<void> {
+  event.preventDefault()
+  if (!detailEventUid) return
+  const idx = events.findIndex((e) => e.uid === detailEventUid)
+  if (idx < 0) return
+
+  const summary = (document.getElementById('detail-summary') as HTMLInputElement).value.trim()
+  const allDay = (document.getElementById('detail-allday') as HTMLInputElement).checked
+  const location = (document.getElementById('detail-location') as HTMLInputElement).value.trim()
+  const description = (
+    document.getElementById('detail-description') as HTMLTextAreaElement
+  ).value.trim()
+  const { start, end } = readDetailTimes(allDay)
+
+  let scope: RecurrenceEditScope = 'all'
+  if (isRecurrenceInstance(detailEventUid) || events[idx].recurrenceId) {
+    const choice = await askRecurrenceScope('edit')
+    if (!choice) return
+    scope = choice
+  }
+
+  const next: CalendarEvent = {
+    ...events[idx],
+    summary: summary || '(No title)',
+    start: start.toISOString(),
+    end: end.toISOString(),
+    allDay,
+    location: location || undefined,
+    description: description || undefined
+  }
+  events[idx] = next
+  markDirty(next.uid)
+  preserveRangeScroll = true
+
+  const mode = detailIsNew || !next.href ? 'create' : 'update'
+  persistEvent(next, mode, scope)
+  detailIsNew = false
+  closeEventDetail()
+  renderCalendar()
+}
+
+async function deleteEventByUid(uid: string): Promise<boolean> {
+  const idx = events.findIndex((e) => e.uid === uid)
+  if (idx < 0) return false
+  const ev = events[idx]
+
+  let scope: RecurrenceEditScope = 'all'
+  if (isRecurrenceInstance(ev.uid) || ev.recurrenceId) {
+    const choice = await askRecurrenceScope('delete')
+    if (!choice) return false
+    scope = choice
+  } else {
+    const ok = await askConfirm({
+      title: 'Delete event',
+      message: 'Delete this event? This cannot be undone.',
+      confirmLabel: 'Delete',
+      danger: true
+    })
+    if (!ok) return false
+  }
+
+  let removed: CalendarEvent[] = []
+  if (scope === 'all' && isRecurrenceInstance(ev.uid)) {
+    const base = ev.uid.split('#')[0]
+    removed = events.filter(
+      (e) => e.uid === ev.uid || e.uid.startsWith(`${base}#`) || e.uid === base
+    )
+    events = events.filter(
+      (e) => e.uid !== ev.uid && !e.uid.startsWith(`${base}#`) && e.uid !== base
+    )
+  } else {
+    removed = events.filter((e) => e.uid === uid)
+    events = events.filter((e) => e.uid !== uid)
+  }
+
+  preserveRangeScroll = true
+  renderCalendar()
+
+  if (isLiveCalDav() && ev.href) {
+    for (const job of writeQueue) {
+      if (job.uid === uid || removed.some((r) => r.uid === job.uid)) {
+        // leave queued writes; delete should win — drop prior jobs for removed uids
+      }
+    }
+    for (let i = writeQueue.length - 1; i >= 0; i--) {
+      if (removed.some((r) => r.uid === writeQueue[i].uid)) writeQueue.splice(i, 1)
+    }
+    enqueueWrite({
+      type: 'delete',
+      label: scope === 'all' ? 'Deleting series…' : 'Deleting event…',
+      uid: ev.uid,
+      event: { ...ev },
+      scope,
+      restore: removed.map((r) => ({ ...r, categories: [...(r.categories || [])] }))
+    })
+  } else {
+    clearDirty(ev.uid)
+    setStatus('Deleted locally')
+  }
+  return true
+}
+
+async function deleteDetailEvent(): Promise<void> {
+  if (!detailEventUid || detailIsNew) return
+  const uid = detailEventUid
+  const ok = await deleteEventByUid(uid)
+  if (ok) closeEventDetail()
+}
+
+function openSearch(): void {
+  searchBox.classList.remove('hidden')
+  searchInput.focus()
+  searchInput.select()
+}
+
+function clearSearch(): void {
+  searchQuery = ''
+  searchInput.value = ''
+  searchBox.classList.add('hidden')
+  renderCalendar()
+}
+
+function exportVisibleIcs(): void {
+  const visible = events.filter((ev) => eventIsVisible(ev))
+  if (visible.length === 0) {
+    setStatus('No visible events to export')
+    return
+  }
+  const ics = eventsToIcs(visible)
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `calendar-export-${dayKey(viewAnchor())}.ics`
+  a.click()
+  URL.revokeObjectURL(url)
+  setStatus(`Exported ${visible.length} event(s)`)
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+}
+
+function setupAutoRefresh(): void {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer)
+  autoRefreshTimer = setInterval(() => {
+    if (!canAutoRefresh()) return
+    void loadEvents(true)
+  }, AUTO_REFRESH_MS)
+}
+
+function defaultCreateRange(): { start: Date; end: Date } {
+  const now = new Date()
+  const day = viewMode === 'day' ? viewAnchor() : now
+  const base = new Date(day.getFullYear(), day.getMonth(), day.getDate(), now.getHours(), 0, 0, 0)
+  const startMin = snapMinutes(base.getHours() * 60 + base.getMinutes())
+  const start = dateAtDayMinutes(day, startMin)
+  const end = dateAtDayMinutes(day, startMin + 30)
+  return { start, end }
+}
+
+function makeEventChip(ev: CalendarEvent): HTMLDivElement {
+  const chip = document.createElement('div')
+  chip.className = 'event-chip tag-colored'
+  chip.style.background = eventTagBackground(ev, 0.28)
+  const start = localDateFromIso(ev.start)
+  const end = localDateFromIso(ev.end)
+  const timeOpts: Intl.DateTimeFormatOptions = {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }
+  const timeLabel = ev.allDay
+    ? 'All day'
+    : `${start.toLocaleTimeString(undefined, timeOpts)} – ${end.toLocaleTimeString(undefined, timeOpts)}`
+  const cats = orderedTagsForEvent(ev).join(', ')
+  const recurring = isRecurrenceInstance(ev.uid) || Boolean(ev.recurrenceId)
+  if (recurring) chip.classList.add('is-recurring')
+  if (ev.isException) chip.classList.add('is-exception')
+  chip.title = [
+    ev.summary,
+    timeLabel,
+    cats || null,
+    recurring ? (ev.isException ? 'modified occurrence' : 'recurring') : null,
+    'right-click for options'
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const body = document.createElement('div')
+  body.className = 'event-chip-body'
+  const titleRow = document.createElement('div')
+  titleRow.className = 'event-title-row'
+  const title = document.createElement('div')
+  title.className = 'title'
+  title.textContent = ev.summary
+  titleRow.appendChild(title)
+  if (recurring) {
+    const icon = document.createElement('i')
+    icon.className = 'fa-solid fa-repeat event-recur-icon'
+    icon.title = ev.isException ? 'Modified occurrence' : 'Recurring'
+    icon.setAttribute('aria-hidden', 'true')
+    titleRow.appendChild(icon)
+  }
+  const time = document.createElement('div')
+  time.className = 'time'
+  time.textContent = timeLabel
+  body.append(titleRow, time)
+  chip.appendChild(body)
+  applyEventTagAccent(chip, ev)
+  bindEventContextMenu(chip, ev.uid)
+  chip.addEventListener('click', (e) => {
+    e.stopPropagation()
+    openEventDetail(ev.uid)
+  })
+  return chip
+}
+
+function syncViewChooser(): void {
+  for (const btn of viewChooser.querySelectorAll('button[data-view]')) {
+    const mode = btn.getAttribute('data-view') as ViewMode
+    const active = mode === viewMode
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-selected', active ? 'true' : 'false')
+  }
+}
+
+function setViewMode(mode: ViewMode): void {
+  viewMode = mode
+  syncViewChooser()
+  const isMonth = mode === 'month'
+  monthView.classList.toggle('hidden', !isMonth)
+  rangeView.classList.toggle('hidden', isMonth)
+  if (isMonth) rangeView.setAttribute('hidden', '')
+  else rangeView.removeAttribute('hidden')
+  try {
+    localStorage.setItem(VIEW_KEY, mode)
+  } catch {
+    // ignore
+  }
+  renderCalendar()
+}
+
+function minutesSinceDayStart(date: Date, day: Date): number {
+  const start = new Date(day.getFullYear(), day.getMonth(), day.getDate())
+  return Math.max(0, Math.min(DAY_MINUTES, (date.getTime() - start.getTime()) / 60000))
+}
+
+function eventDayBounds(ev: CalendarEvent, day: Date): { startMin: number; endMin: number } | null {
+  const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate())
+  const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)
+  const start = localDateFromIso(ev.start)
+  let end = localDateFromIso(ev.end)
+  if (ev.allDay && end.getTime() <= start.getTime()) {
+    end = new Date(end.getTime() + 24 * 60 * 60 * 1000)
+  }
+  if (start >= dayEnd || end <= dayStart) return null
+  const clippedStart = start < dayStart ? dayStart : start
+  const clippedEnd = end > dayEnd ? dayEnd : end
+  const startMin = minutesSinceDayStart(clippedStart, day)
+  let endMin = minutesSinceDayStart(clippedEnd, day)
+  if (endMin <= startMin) endMin = Math.min(DAY_MINUTES, startMin + 30)
+  return { startMin, endMin }
+}
+
+type LaidOutEvent = {
+  ev: CalendarEvent
+  startMin: number
+  endMin: number
+  col: number
+  colCount: number
+}
+
+function layoutTimedEvents(day: Date, dayEvents: CalendarEvent[]): LaidOutEvent[] {
+  const timed = dayEvents
+    .filter((ev) => !ev.allDay)
+    .map((ev) => {
+      const bounds = eventDayBounds(ev, day)
+      return bounds ? { ev, ...bounds } : null
+    })
+    .filter((x): x is { ev: CalendarEvent; startMin: number; endMin: number } => Boolean(x))
+    .sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin)
+
+  const active: LaidOutEvent[] = []
+  const result: LaidOutEvent[] = []
+
+  for (const item of timed) {
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i].endMin <= item.startMin) active.splice(i, 1)
+    }
+    const used = new Set(active.map((a) => a.col))
+    let col = 0
+    while (used.has(col)) col += 1
+    const laid: LaidOutEvent = { ...item, col, colCount: 1 }
+    active.push(laid)
+    result.push(laid)
+    const groupCount = Math.max(...active.map((a) => a.col)) + 1
+    for (const a of active) a.colCount = Math.max(a.colCount, groupCount)
+  }
+
+  // Propagate max colCount within overlapping clusters
+  for (let i = 0; i < result.length; i++) {
+    let maxCols = result[i].colCount
+    for (let j = 0; j < result.length; j++) {
+      if (i === j) continue
+      const a = result[i]
+      const b = result[j]
+      if (a.startMin < b.endMin && b.startMin < a.endMin) {
+        maxCols = Math.max(maxCols, a.colCount, b.colCount)
+      }
+    }
+    result[i].colCount = maxCols
+  }
+
+  return result
+}
+
+function formatHourLabel(hour: number): string {
+  return `${String(hour).padStart(2, '0')}:00`
+}
+
+function formatClock(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(DAY_MINUTES, Math.round(totalMinutes)))
+  const h = Math.floor(clamped / 60) % 24
+  const m = clamped % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+function snapMinutes(value: number): number {
+  return Math.round(value / SNAP_MINUTES) * SNAP_MINUTES
+}
+
+function clampMinutes(value: number, min = 0, max = DAY_MINUTES): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+function minutesToPx(minutes: number, totalHeight: number): number {
+  return (minutes / DAY_MINUTES) * totalHeight
+}
+
+function pxToMinutes(px: number): number {
+  return (px / HOUR_HEIGHT_PX) * 60
+}
+
+function dateAtDayMinutes(day: Date, minutes: number): Date {
+  const clamped = clampMinutes(minutes)
+  const h = Math.floor(clamped / 60)
+  const m = clamped % 60
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m, 0, 0)
+}
+
+async function updateEventLocalTimes(uid: string, start: Date, end: Date): Promise<void> {
+  const idx = events.findIndex((ev) => ev.uid === uid)
+  if (idx < 0) return
+  const previous = events[idx]
+  events[idx] = {
+    ...events[idx],
+    start: start.toISOString(),
+    end: end.toISOString(),
+    allDay: false
+  }
+  markDirty(uid)
+  events.sort((a, b) => a.start.localeCompare(b.start))
+  preserveRangeScroll = true
+  renderCalendar()
+
+  let scope: RecurrenceEditScope = 'all'
+  if (isRecurrenceInstance(uid) || previous.recurrenceId) {
+    const choice = await askRecurrenceScope('move')
+    if (!choice) {
+      const restoreIdx = events.findIndex((e) => e.uid === uid)
+      if (restoreIdx >= 0) events[restoreIdx] = previous
+      clearDirty(uid)
+      renderCalendar()
+      return
+    }
+    scope = choice
+  }
+
+  const current = events.find((e) => e.uid === uid)
+  if (!current) return
+  void persistEvent(current, current.href ? 'update' : 'create', scope)
+}
+
+function applyBlockColumnLayout(
+  block: HTMLElement,
+  col: number,
+  colCount: number
+): void {
+  const m = EVENT_MARGIN_PX
+  const n = Math.max(1, colCount)
+  const c = Math.max(0, Math.min(col, n - 1))
+  block.style.left = `calc(${m * (c + 1)}px + ${c} * (100% - ${(n + 1) * m}px) / ${n})`
+  block.style.width = `calc((100% - ${(n + 1) * m}px) / ${n})`
+  block.style.right = 'auto'
+}
+
+function applyBlockGeometry(
+  block: HTMLElement,
+  startMin: number,
+  endMin: number,
+  totalHeight: number
+): void {
+  const duration = Math.max(0, endMin - startMin)
+  const rawHeight = minutesToPx(duration, totalHeight)
+  const height = Math.max(rawHeight - EVENT_MARGIN_PX, Math.min(18, rawHeight))
+  block.style.top = `${minutesToPx(startMin, totalHeight)}px`
+  block.style.height = `${height}px`
+  block.classList.toggle('short', duration <= SNAP_MINUTES)
+  block.classList.toggle('compact', duration > SNAP_MINUTES && duration < 60)
+  const timeLabel = `${formatClock(startMin)} – ${formatClock(endMin)}`
+  const timeEl = block.querySelector('.time')
+  if (timeEl) timeEl.textContent = timeLabel
+  const titleText = block.querySelector('.title')?.textContent || ''
+  if (titleText) {
+    block.title = `${titleText} · ${timeLabel} · drag to move · right-click for options`
+  }
+}
+
+function clearDragGuide(drag: ActiveDrag): void {
+  drag.guide?.remove()
+  drag.guide = null
+}
+
+function placeDragGuide(drag: ActiveDrag, minutes: number): void {
+  const totalHeight = HOUR_HEIGHT_PX * 24
+  const col =
+    drag.columnsEl.querySelector(
+      `.time-view-day-col[data-day-index="${drag.previewDayIndex}"]`
+    ) || drag.sourceCol
+  if (!drag.guide) {
+    drag.guide = document.createElement('div')
+    drag.guide.className = 'time-view-drag-guide'
+  }
+  if (drag.guide.parentElement !== col) col.appendChild(drag.guide)
+  drag.guide.style.top = `${minutesToPx(minutes, totalHeight)}px`
+}
+
+function computeDragPreview(drag: ActiveDrag, clientX: number, clientY: number): void {
+  const deltaMin = pxToMinutes(clientY - drag.originClientY)
+  let startMin = drag.startMin
+  let endMin = drag.endMin
+  let dayIndex = drag.dayIndex
+
+  if (drag.mode === 'move') {
+    const duration = drag.durationMin
+    startMin = snapMinutes(clampMinutes(drag.startMin + deltaMin, 0, DAY_MINUTES - MIN_DURATION_MINUTES))
+    endMin = clampMinutes(startMin + duration, startMin + MIN_DURATION_MINUTES, DAY_MINUTES)
+    if (endMin - startMin !== duration && startMin + duration <= DAY_MINUTES) {
+      endMin = startMin + duration
+    }
+    const cols = [...drag.columnsEl.querySelectorAll('.time-view-day-col')]
+    for (let i = 0; i < cols.length; i++) {
+      const rect = cols[i].getBoundingClientRect()
+      if (clientX >= rect.left && clientX < rect.right) {
+        dayIndex = i
+        break
+      }
+    }
+  } else if (drag.mode === 'resize-start') {
+    startMin = snapMinutes(
+      clampMinutes(drag.startMin + deltaMin, 0, drag.endMin - MIN_DURATION_MINUTES)
+    )
+    endMin = drag.endMin
+  } else {
+    startMin = drag.startMin
+    endMin = snapMinutes(
+      clampMinutes(drag.endMin + deltaMin, drag.startMin + MIN_DURATION_MINUTES, DAY_MINUTES)
+    )
+  }
+
+  drag.previewStartMin = startMin
+  drag.previewEndMin = endMin
+  drag.previewDayIndex = dayIndex
+}
+
+function paintDragPreview(drag: ActiveDrag): void {
+  const totalHeight = HOUR_HEIGHT_PX * 24
+  const targetCol =
+    (drag.columnsEl.querySelector(
+      `.time-view-day-col[data-day-index="${drag.previewDayIndex}"]`
+    ) as HTMLElement | null) || drag.sourceCol
+
+  if (drag.block.parentElement !== targetCol) {
+    targetCol.appendChild(drag.block)
+    applyBlockColumnLayout(drag.block, 0, 1)
+  }
+
+  applyBlockGeometry(drag.block, drag.previewStartMin, drag.previewEndMin, totalHeight)
+  placeDragGuide(
+    drag,
+    drag.mode === 'resize-end' ? drag.previewEndMin : drag.previewStartMin
+  )
+}
+
+function endActiveDrag(commit: boolean): void {
+  const drag = activeDrag
+  if (!drag) return
+  activeDrag = null
+
+  document.body.classList.remove('is-event-dragging', 'is-event-resizing')
+  drag.block.classList.remove('dragging', 'resizing')
+  clearDragGuide(drag)
+
+  try {
+    drag.block.releasePointerCapture(drag.pointerId)
+  } catch {
+    // ignore
+  }
+
+  if (!commit) {
+    preserveRangeScroll = true
+    renderCalendar()
+    return
+  }
+
+  const day = drag.days[drag.previewDayIndex] || drag.days[drag.dayIndex]
+  const start = dateAtDayMinutes(day, drag.previewStartMin)
+  const end = dateAtDayMinutes(day, drag.previewEndMin)
+  if (end <= start) {
+    preserveRangeScroll = true
+    renderCalendar()
+    return
+  }
+  void updateEventLocalTimes(drag.uid, start, end)
+}
+
+function onDragPointerMove(event: PointerEvent): void {
+  const drag = activeDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  event.preventDefault()
+  const moved =
+    Math.abs(event.clientX - drag.originClientX) > 3 ||
+    Math.abs(event.clientY - drag.originClientY) > 3
+  if (moved) dragMoved = true
+  computeDragPreview(drag, event.clientX, event.clientY)
+  paintDragPreview(drag)
+}
+
+function onDragPointerUp(event: PointerEvent): void {
+  const drag = activeDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  event.preventDefault()
+  const uid = drag.uid
+  const wasClick = !dragMoved && drag.mode === 'move'
+  window.removeEventListener('pointermove', onDragPointerMove)
+  window.removeEventListener('pointerup', onDragPointerUp)
+  window.removeEventListener('pointercancel', onDragPointerCancel)
+  endActiveDrag(!wasClick)
+  if (wasClick) openEventDetail(uid)
+}
+
+function onDragPointerCancel(event: PointerEvent): void {
+  const drag = activeDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  window.removeEventListener('pointermove', onDragPointerMove)
+  window.removeEventListener('pointerup', onDragPointerUp)
+  window.removeEventListener('pointercancel', onDragPointerCancel)
+  endActiveDrag(false)
+}
+
+function beginEventDrag(
+  event: PointerEvent,
+  mode: DragMode,
+  item: LaidOutEvent,
+  dayIndex: number,
+  days: Date[],
+  block: HTMLDivElement,
+  sourceCol: HTMLElement,
+  columnsEl: HTMLElement
+): void {
+  if (event.button !== 0 || activeDrag) return
+  event.preventDefault()
+  event.stopPropagation()
+
+  dragMoved = false
+  activeDrag = {
+    mode,
+    pointerId: event.pointerId,
+    uid: item.ev.uid,
+    dayIndex,
+    days,
+    startMin: item.startMin,
+    endMin: item.endMin,
+    durationMin: Math.max(MIN_DURATION_MINUTES, item.endMin - item.startMin),
+    originClientY: event.clientY,
+    originClientX: event.clientX,
+    block,
+    sourceCol,
+    columnsEl,
+    guide: null,
+    previewStartMin: item.startMin,
+    previewEndMin: item.endMin,
+    previewDayIndex: dayIndex
+  }
+
+  block.classList.add(mode === 'move' ? 'dragging' : 'resizing')
+  document.body.classList.add('is-event-dragging')
+  document.body.classList.toggle('is-event-resizing', mode !== 'move')
+  try {
+    block.setPointerCapture(event.pointerId)
+  } catch {
+    // ignore
+  }
+
+  window.addEventListener('pointermove', onDragPointerMove, { passive: false })
+  window.addEventListener('pointerup', onDragPointerUp)
+  window.addEventListener('pointercancel', onDragPointerCancel)
+}
+
+function syncTimeViewScrollbarGutter(): void {
+  const gutter = Math.max(0, rangeScroll.offsetWidth - rangeScroll.clientWidth)
+  rangeHeader.style.paddingRight = `${gutter}px`
+  rangeAllDay.style.paddingRight = `${gutter}px`
+}
+
+function renderRangeView(): void {
+  const days = daysForCurrentView()
+  const todayKey = dayKey(new Date())
+  const cols = days.length
+  const dayNameFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
+  const dayDateFmt = new Intl.DateTimeFormat(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: viewMode === 'day' ? 'numeric' : undefined
+  })
+  const totalHeight = HOUR_HEIGHT_PX * 24
+  const savedScroll = rangeScroll.scrollTop
+
+  rangeHeader.innerHTML = ''
+  rangeAllDay.innerHTML = ''
+  rangeGrid.innerHTML = ''
+
+  const headerGutter = document.createElement('div')
+  headerGutter.className = 'time-view-header-gutter'
+  const headerDays = document.createElement('div')
+  headerDays.className = 'time-view-days'
+  headerDays.style.gridTemplateColumns = `repeat(${cols}, 1fr)`
+
+  const allDayLabel = document.createElement('div')
+  allDayLabel.className = 'time-view-allday-label'
+  allDayLabel.textContent = 'All day'
+  const allDayCols = document.createElement('div')
+  allDayCols.className = 'time-view-allday-cols'
+  allDayCols.style.gridTemplateColumns = `repeat(${cols}, 1fr)`
+
+  for (const day of days) {
+    const head = document.createElement('div')
+    head.className = 'time-view-day-head'
+    if (dayKey(day) === todayKey) head.classList.add('today')
+    const name = document.createElement('div')
+    name.className = 'time-view-day-name'
+    name.textContent = dayNameFmt.format(day)
+    const num = document.createElement('div')
+    num.className = 'time-view-day-num'
+    num.textContent = dayDateFmt.format(day)
+    head.append(name, num)
+    headerDays.appendChild(head)
+
+    const allDayCol = document.createElement('div')
+    allDayCol.className = 'time-view-allday-col'
+    for (const ev of eventsForDay(day).filter((e) => e.allDay)) {
+      allDayCol.appendChild(makeEventChip(ev))
+    }
+    allDayCols.appendChild(allDayCol)
+  }
+
+  rangeHeader.append(headerGutter, headerDays)
+  rangeAllDay.append(allDayLabel, allDayCols)
+
+  const gutter = document.createElement('div')
+  gutter.className = 'time-view-gutter'
+  gutter.style.height = `${totalHeight}px`
+  for (let hour = 0; hour < 24; hour++) {
+    const label = document.createElement('div')
+    label.className = 'time-view-hour-label'
+    label.style.top = `${hour * HOUR_HEIGHT_PX}px`
+    label.textContent = hour === 0 ? '' : formatHourLabel(hour)
+    gutter.appendChild(label)
+  }
+
+  const columns = document.createElement('div')
+  columns.className = 'time-view-columns'
+  columns.style.gridTemplateColumns = `repeat(${cols}, 1fr)`
+  columns.style.height = `${totalHeight}px`
+
+  days.forEach((day, dayIndex) => {
+    const col = document.createElement('div')
+    col.className = 'time-view-day-col'
+    col.dataset.dayIndex = String(dayIndex)
+    col.dataset.dayKey = dayKey(day)
+    col.style.height = `${totalHeight}px`
+    if (dayKey(day) === todayKey) col.classList.add('today')
+    const workingDay = isWorkDay(day)
+    appendOffHoursBands(col, totalHeight, workingDay)
+
+    for (let hour = 0; hour < 24; hour++) {
+      const line = document.createElement('div')
+      line.className = 'time-view-hour-line'
+      line.style.top = `${hour * HOUR_HEIGHT_PX}px`
+      col.appendChild(line)
+      const half = document.createElement('div')
+      half.className = 'time-view-hour-line half'
+      half.style.top = `${hour * HOUR_HEIGHT_PX + HOUR_HEIGHT_PX / 2}px`
+      col.appendChild(half)
+    }
+
+    col.addEventListener('dblclick', (e) => {
+      if ((e.target as HTMLElement).closest('.time-view-event')) return
+      const rect = col.getBoundingClientRect()
+      const localY = e.clientY - rect.top
+      const minutes = snapMinutes(clampMinutes(pxToMinutes(localY)))
+      const start = dateAtDayMinutes(day, minutes)
+      const end = dateAtDayMinutes(day, minutes + 30)
+      openCreateEventDetail(start, end)
+    })
+
+    // Empty-slot drag to create
+    let slotDrag: { pointerId: number; startMin: number } | null = null
+    col.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || activeDrag) return
+      if ((e.target as HTMLElement).closest('.time-view-event')) return
+      const rect = col.getBoundingClientRect()
+      const localY = e.clientY - rect.top
+      const startMin = snapMinutes(clampMinutes(pxToMinutes(localY)))
+      slotDrag = { pointerId: e.pointerId, startMin }
+      try {
+        col.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore
+      }
+    })
+    col.addEventListener('pointerup', (e) => {
+      if (!slotDrag || slotDrag.pointerId !== e.pointerId) return
+      const rect = col.getBoundingClientRect()
+      const localY = e.clientY - rect.top
+      let endMin = snapMinutes(clampMinutes(pxToMinutes(localY)))
+      let startMin = slotDrag.startMin
+      slotDrag = null
+      if (Math.abs(endMin - startMin) < MIN_DURATION_MINUTES) return
+      if (endMin < startMin) [startMin, endMin] = [endMin, startMin]
+      if (endMin - startMin < MIN_DURATION_MINUTES) endMin = startMin + MIN_DURATION_MINUTES
+      openCreateEventDetail(dateAtDayMinutes(day, startMin), dateAtDayMinutes(day, endMin))
+    })
+
+    const laidOut = layoutTimedEvents(day, eventsForDay(day))
+    for (const item of laidOut) {
+      const block = document.createElement('div')
+      block.className = 'time-view-event tag-colored'
+      block.style.background = eventTagBackground(item.ev, 0.88)
+      applyBlockColumnLayout(block, item.col, item.colCount)
+      const resizeTop = document.createElement('div')
+      resizeTop.className = 'time-view-event-resize top'
+      resizeTop.title = 'Resize start'
+      const resizeBottom = document.createElement('div')
+      resizeBottom.className = 'time-view-event-resize bottom'
+      resizeBottom.title = 'Resize end'
+
+      const recurring =
+        isRecurrenceInstance(item.ev.uid) || Boolean(item.ev.recurrenceId)
+      if (recurring) block.classList.add('is-recurring')
+      if (item.ev.isException) block.classList.add('is-exception')
+
+      const body = document.createElement('div')
+      body.className = 'time-view-event-body'
+      const titleRow = document.createElement('div')
+      titleRow.className = 'event-title-row'
+      const title = document.createElement('div')
+      title.className = 'title'
+      title.textContent = item.ev.summary
+      titleRow.appendChild(title)
+      if (recurring) {
+        const icon = document.createElement('i')
+        icon.className = 'fa-solid fa-repeat event-recur-icon'
+        icon.title = item.ev.isException ? 'Modified occurrence' : 'Recurring'
+        icon.setAttribute('aria-hidden', 'true')
+        titleRow.appendChild(icon)
+      }
+      const time = document.createElement('div')
+      time.className = 'time'
+      time.textContent = `${formatClock(item.startMin)} – ${formatClock(item.endMin)}`
+      body.append(titleRow, time)
+
+      block.append(resizeTop, body)
+      applyEventTagAccent(block, item.ev)
+      block.append(resizeBottom)
+      applyBlockGeometry(block, item.startMin, item.endMin, totalHeight)
+      bindEventContextMenu(block, item.ev.uid)
+      const baseTitle = block.title || item.ev.summary
+      block.title = recurring
+        ? `${baseTitle} · ${item.ev.isException ? 'modified occurrence' : 'recurring'}`
+        : baseTitle
+
+      resizeTop.addEventListener('pointerdown', (e) => {
+        beginEventDrag(e, 'resize-start', item, dayIndex, days, block, col, columns)
+      })
+      resizeBottom.addEventListener('pointerdown', (e) => {
+        beginEventDrag(e, 'resize-end', item, dayIndex, days, block, col, columns)
+      })
+      block.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return
+        if ((e.target as HTMLElement).closest('.time-view-event-resize')) return
+        closeEventContextMenu()
+        beginEventDrag(e, 'move', item, dayIndex, days, block, col, columns)
+      })
+      col.appendChild(block)
+    }
+
+    if (dayKey(day) === todayKey) {
+      const now = new Date()
+      const mins = now.getHours() * 60 + now.getMinutes()
+      const nowLine = document.createElement('div')
+      nowLine.className = 'time-view-now'
+      nowLine.style.top = `${(mins / DAY_MINUTES) * totalHeight}px`
+      col.appendChild(nowLine)
+    }
+
+    columns.appendChild(col)
+  })
+
+  rangeGrid.append(gutter, columns)
+
+  requestAnimationFrame(() => {
+    if (preserveRangeScroll) {
+      rangeScroll.scrollTop = savedScroll
+      preserveRangeScroll = false
+    } else {
+      const anchorHour = new Date().getHours()
+      rangeScroll.scrollTop = Math.max(0, (anchorHour - 1) * HOUR_HEIGHT_PX)
+    }
+    syncTimeViewScrollbarGutter()
+  })
+}
+
+function renderMonthGrid(): void {
+  monthGrid.innerHTML = ''
+  const todayKey = dayKey(new Date())
+
+  for (const day of buildGridDays(viewYear, viewMonth)) {
+    const cell = document.createElement('div')
+    cell.className = 'day-cell'
+    if (day.getMonth() !== viewMonth) cell.classList.add('outside')
+    if (dayKey(day) === todayKey) cell.classList.add('today')
+    if (!isWorkDay(day)) cell.classList.add('off-day')
+
+    const number = document.createElement('div')
+    number.className = 'day-number'
+    number.textContent = String(day.getDate())
+    cell.appendChild(number)
+
+    const list = document.createElement('div')
+    list.className = 'event-list'
+    const dayEvents = eventsForDay(day)
+    const visible = dayEvents.slice(0, MAX_VISIBLE_EVENTS)
+    for (const ev of visible) list.appendChild(makeEventChip(ev))
+    if (dayEvents.length > MAX_VISIBLE_EVENTS) {
+      const more = document.createElement('button')
+      more.type = 'button'
+      more.className = 'event-more'
+      more.textContent = `+${dayEvents.length - MAX_VISIBLE_EVENTS} more`
+      more.addEventListener('click', (e) => {
+        e.stopPropagation()
+        setViewAnchor(day)
+        setViewMode('day')
+        ensureCalendarReady()
+      })
+      list.appendChild(more)
+    }
+    cell.appendChild(list)
+    monthGrid.appendChild(cell)
+  }
+}
+
+function renderCalendarViews(): void {
+  renderMonthLabel()
+  renderMiniGrid()
+  if (viewMode === 'month') renderMonthGrid()
+  else renderRangeView()
+}
+
+function renderCalendar(): void {
+  renderSidebarTags()
+  renderSettingsTags()
+  renderCalendarViews()
+}
+
+async function loadEvents(forceRefresh = false): Promise<void> {
+  // Navigation uses in-memory calendar; only sync when forced, missing, or stale.
+  if (
+    calendarLoaded &&
+    !forceRefresh &&
+    Date.now() - lastSyncedAt < AUTO_REFRESH_MS
+  ) {
+    renderCalendar()
+    return
+  }
+
+  if (syncInFlight) {
+    await syncInFlight
+    if (!forceRefresh) {
+      renderCalendar()
+      return
+    }
+  }
+
+  calendarSyncing = true
+  updateSyncIndicator()
+  setError(null)
+
+  syncInFlight = (async () => {
+    try {
+      const result = await api().syncCalendarEvents(forceRefresh)
+      events = mergeRemoteWithDirty(result.events)
+      calendarLoaded = true
+      lastSyncedAt = result.fetchedAt || Date.now()
+      await pruneTagSettingsToDiscovered()
+      renderCalendar()
+    } catch (err) {
+      if (!calendarLoaded && dirtyUids.size === 0) events = []
+      renderCalendar()
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      calendarSyncing = false
+      syncInFlight = null
+      updateSyncIndicator()
+    }
+  })()
+
+  await syncInFlight
+}
+
+/** Soft sync when navigating — never blocks UI; no-op if fresh. */
+function ensureCalendarReady(): void {
+  renderCalendar()
+  if (!calendarLoaded) {
+    void loadEvents(false)
+    return
+  }
+  if (Date.now() - lastSyncedAt >= AUTO_REFRESH_MS && canAutoRefresh()) {
+    void loadEvents(false)
+  }
+}
+
+async function onTestConnection(): Promise<void> {
+  const serverUrl = (document.getElementById('serverUrl') as HTMLInputElement).value.trim()
+  const username = (document.getElementById('username') as HTMLInputElement).value.trim()
+  const password = (document.getElementById('password') as HTMLInputElement).value
+
+  if (!serverUrl || !username || !password) {
+    setError('Fill in server URL, username, and password first.')
+    return
+  }
+
+  btnTest.disabled = true
+  setError(null)
+  setStatus('Connecting…')
+  try {
+    await api().saveSettings({
+      serverUrl,
+      username,
+      password,
+      theme: selectedTheme(),
+      ...readWorkSettingsFromForm()
+    })
+    const result = await api().testConnection()
+    knownCalendars = result.calendars
+    populateCalendarSelect(result.calendars, calendarSelect.value)
+    renderSidebarCalendars()
+    setStatus(`Connected. Found ${result.calendars.length} calendar(s).`)
+    if (result.calendars.length === 1) {
+      calendarSelect.value = result.calendars[0].url
+    }
+  } catch (err) {
+    setStatus(null)
+    setError(err instanceof Error ? err.message : String(err))
+  } finally {
+    btnTest.disabled = false
+  }
+}
+
+async function onSaveSettings(event: Event): Promise<void> {
+  event.preventDefault()
+  const serverUrl = (document.getElementById('serverUrl') as HTMLInputElement).value.trim()
+  const username = (document.getElementById('username') as HTMLInputElement).value.trim()
+  const password = (document.getElementById('password') as HTMLInputElement).value
+  const calendarUrl = calendarSelect.value
+  const selected = calendarSelect.selectedOptions[0]
+  const calendarDisplayName =
+    calendarUrl && selected?.textContent ? selected.textContent : ''
+  const theme = selectedTheme()
+  const work = readWorkSettingsFromForm()
+
+  applyTheme(theme)
+
+  try {
+    settings = await api().saveSettings({
+      serverUrl,
+      username,
+      password,
+      calendarUrl,
+      calendarDisplayName,
+      theme,
+      ...work
+    })
+    renderSidebarCalendars()
+    setError(null)
+    setStatus('Settings saved')
+    calendarLoaded = false
+    lastSyncedAt = 0
+    await loadEvents(true)
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function persistWorkSettingsLive(): Promise<void> {
+  const work = readWorkSettingsFromForm()
+  settings = await api().saveSettings(work)
+  populateWorkHourSelects(settings)
+  renderCalendar()
+}
+
+function shiftView(delta: number): void {
+  const anchor = viewAnchor()
+  if (viewMode === 'day') {
+    anchor.setDate(anchor.getDate() + delta)
+  } else if (viewMode === 'week' || viewMode === 'workweek') {
+    anchor.setDate(anchor.getDate() + delta * 7)
+  } else {
+    anchor.setMonth(anchor.getMonth() + delta, 1)
+  }
+  setViewAnchor(anchor)
+  ensureCalendarReady()
+}
+
+function shiftMonthOnly(delta: number): void {
+  const d = new Date(viewYear, viewMonth + delta, Math.min(viewDay, 28))
+  setViewAnchor(d)
+  ensureCalendarReady()
+}
+
+function setSidebarCollapsed(collapsed: boolean): void {
+  appRoot.classList.toggle('sidebar-collapsed', collapsed)
+  btnMenu.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+  btnMenu.title = collapsed ? 'Show sidebar' : 'Hide sidebar'
+  try {
+    localStorage.setItem(SIDEBAR_KEY, collapsed ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
+function toggleSidebar(): void {
+  setSidebarCollapsed(!appRoot.classList.contains('sidebar-collapsed'))
+}
+
+function bindUi(): void {
+  btnMenu.addEventListener('click', () => toggleSidebar())
+  btnPrev.addEventListener('click', () => shiftView(-1))
+  btnNext.addEventListener('click', () => shiftView(1))
+  btnMiniPrev.addEventListener('click', () => shiftMonthOnly(-1))
+  btnMiniNext.addEventListener('click', () => shiftMonthOnly(1))
+  btnToday.addEventListener('click', () => {
+    setViewAnchor(new Date())
+    ensureCalendarReady()
+  })
+  btnRefresh.addEventListener('click', () => void loadEvents(true))
+  btnSearch.addEventListener('click', () => openSearch())
+  btnSearchClear.addEventListener('click', () => clearSearch())
+  btnExport.addEventListener('click', () => exportVisibleIcs())
+  btnAdd.disabled = false
+  btnAdd.title = 'Add event'
+  btnAdd.removeAttribute('disabled')
+  btnAdd.addEventListener('click', () => {
+    const { start, end } = defaultCreateRange()
+    openCreateEventDetail(start, end)
+  })
+  btnDeleteDetail.addEventListener('click', () => void deleteDetailEvent())
+  btnCloseDetail.addEventListener('click', () => closeEventDetail())
+  eventDetail.addEventListener('click', (e) => {
+    if (e.target === eventDetail) closeEventDetail()
+  })
+  eventDetailForm.addEventListener('submit', (e) => void applyEventDetail(e))
+  document.getElementById('detail-allday')?.addEventListener('change', (e) => {
+    syncDetailTimeInputs((e.target as HTMLInputElement).checked)
+  })
+  btnAppPromptClose.addEventListener('click', () => closeAppPrompt(null))
+  appPrompt.addEventListener('click', (e) => {
+    if (e.target === appPrompt) closeAppPrompt(null)
+  })
+  searchInput.addEventListener('input', () => {
+    searchQuery = searchInput.value
+    if (searchQuery.trim() && searchBox.classList.contains('hidden')) {
+      searchBox.classList.remove('hidden')
+    }
+    renderCalendar()
+  })
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation()
+      clearSearch()
+    }
+  })
+  btnSettings.addEventListener('click', () => openSettings())
+  btnCloseSettings.addEventListener('click', () => closeSettings())
+  settingsNav.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest(
+      'button[data-settings-section]'
+    ) as HTMLButtonElement | null
+    if (!btn) return
+    const sectionId = btn.getAttribute('data-settings-section')
+    if (sectionId) scrollToSettingsSection(sectionId)
+  })
+  viewChooser.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest('button[data-view]') as HTMLButtonElement | null
+    if (!btn) return
+    setViewMode(btn.getAttribute('data-view') as ViewMode)
+  })
+  btnTest.addEventListener('click', () => void onTestConnection())
+  settingsForm.addEventListener('submit', (e) => void onSaveSettings(e))
+  bindSettingsScrollSpy()
+
+  for (const input of settingsForm.querySelectorAll('input[name="theme"]')) {
+    input.addEventListener('change', () => {
+      const theme = selectedTheme()
+      applyTheme(theme)
+      void api().saveSettings({ theme })
+    })
+  }
+
+  const workStart = document.getElementById('workDayStart') as HTMLSelectElement
+  const workEnd = document.getElementById('workDayEnd') as HTMLSelectElement
+  workStart.addEventListener('change', () => void persistWorkSettingsLive())
+  workEnd.addEventListener('change', () => void persistWorkSettingsLive())
+  document.getElementById('work-days')?.addEventListener('change', (e) => {
+    if ((e.target as HTMLElement).matches('input[name="workDays"]')) {
+      void persistWorkSettingsLive()
+    }
+  })
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!appPrompt.classList.contains('hidden')) {
+        closeAppPrompt(null)
+        return
+      }
+      if (!eventContextMenu.classList.contains('hidden')) {
+        closeEventContextMenu()
+        return
+      }
+      if (!eventDetail.classList.contains('hidden')) {
+        closeEventDetail()
+        return
+      }
+      if (!searchBox.classList.contains('hidden') && searchQuery.trim() === '') {
+        clearSearch()
+        return
+      }
+      if (appRoot.classList.contains('settings-open')) {
+        closeSettings()
+        return
+      }
+      return
+    }
+
+    if (isTypingTarget(e.target)) return
+    if (appRoot.classList.contains('settings-open')) return
+
+    if (e.key === 't' || e.key === 'T') {
+      e.preventDefault()
+      setViewAnchor(new Date())
+      ensureCalendarReady()
+      return
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      shiftView(-1)
+      return
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      shiftView(1)
+      return
+    }
+    if (e.key === '/') {
+      e.preventDefault()
+      openSearch()
+    }
+  })
+
+  document.addEventListener('pointerdown', (e) => {
+    if (eventContextMenu.classList.contains('hidden')) return
+    if (eventContextMenu.contains(e.target as Node)) return
+    closeEventContextMenu()
+  })
+
+  window.addEventListener('resize', () => {
+    if (viewMode !== 'month') syncTimeViewScrollbarGutter()
+    if (!eventContextMenu.classList.contains('hidden')) closeEventContextMenu()
+  })
+
+  window.addEventListener('focus', () => {
+    if (!canAutoRefresh()) return
+    void loadEvents(true)
+  })
+
+  rangeScroll.addEventListener(
+    'scroll',
+    () => {
+      if (ignoreScrollMenuClose) return
+      if (!eventContextMenu.classList.contains('hidden')) closeEventContextMenu()
+    },
+    { passive: true }
+  )
+
+  setupAutoRefresh()
+}
+
+async function init(): Promise<void> {
+  setViewAnchor(new Date())
+
+  try {
+    setSidebarCollapsed(localStorage.getItem(SIDEBAR_KEY) === '1')
+  } catch {
+    setSidebarCollapsed(false)
+  }
+
+  let savedView: ViewMode = 'month'
+  try {
+    const raw = localStorage.getItem(VIEW_KEY)
+    if (raw === 'day' || raw === 'workweek' || raw === 'week' || raw === 'month') savedView = raw
+  } catch {
+    // ignore
+  }
+
+  renderWeekdays()
+  setViewMode(savedView)
+
+  try {
+    settings = await api().getSettings()
+    applyTheme(settings.theme || 'light')
+    fillSettingsForm(settings)
+
+    if (settings.serverUrl && settings.username && settings.password && window.caldav) {
+      try {
+        const result = await api().listCalendars()
+        knownCalendars = result
+        populateCalendarSelect(result, settings.calendarUrl)
+        renderSidebarCalendars()
+      } catch {
+        // Keep offline UI if listing fails
+      }
+    }
+
+    await loadEvents()
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
+}
+
+bindUi()
+void init()
