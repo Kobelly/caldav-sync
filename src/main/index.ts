@@ -10,7 +10,17 @@ import {
   testConnection,
   updateEvent
 } from './caldav'
+import {
+  checkForUpdates,
+  downloadUpdate,
+  getAppVersion,
+  initAutoUpdater,
+  quitAndInstallUpdate,
+  refreshUpdaterPrefs
+} from './updater'
 import type { CalendarEvent, RecurrenceEditScope } from '../shared/types'
+
+let mainWindow: BrowserWindow | null = null
 
 function resolveAppIcon(): string | undefined {
   const candidates = [
@@ -21,7 +31,7 @@ function resolveAppIcon(): string | undefined {
   return candidates.find((path) => path && existsSync(path))
 }
 
-function createWindow(): void {
+function createWindow(): BrowserWindow {
   const iconPath = resolveAppIcon()
   const win = new BrowserWindow({
     width: 1100,
@@ -39,57 +49,60 @@ function createWindow(): void {
     }
   })
 
+  mainWindow = win
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null
+  })
+
   if (process.env.ELECTRON_RENDERER_URL) {
     win.loadURL(process.env.ELECTRON_RENDERER_URL)
   } else {
     win.loadFile(join(__dirname, '../renderer/index.html'))
   }
+  return win
 }
 
 function registerIpc(): void {
-  ipcMain.handle('settings:get', () => {
-    const settings = getSettings()
-    // Never send password hash elsewhere; renderer needs it for the form
-    return settings
-  })
+  ipcMain.handle('settings:get', () => getSettings())
 
   ipcMain.handle('settings:save', (_event, partial: Partial<CaldavSettings>) => {
-    return saveSettings(partial)
+    const next = saveSettings(partial)
+    if (
+      partial.autoCheckUpdates !== undefined ||
+      partial.autoDownloadUpdates !== undefined ||
+      partial.allowPrereleaseUpdates !== undefined
+    ) {
+      refreshUpdaterPrefs()
+    }
+    return next
   })
 
-  ipcMain.handle('caldav:listCalendars', async () => {
-    return listCalendars()
-  })
-
-  ipcMain.handle('caldav:testConnection', async () => {
-    return testConnection()
-  })
-
-  ipcMain.handle('caldav:syncCalendarEvents', async (_event, forceRefresh = false) => {
-    return syncCalendarEvents({ forceRefresh: Boolean(forceRefresh) })
-  })
-
-  ipcMain.handle('caldav:createEvent', async (_event, event: CalendarEvent) => {
-    return createEvent(event)
-  })
-
+  ipcMain.handle('caldav:listCalendars', async () => listCalendars())
+  ipcMain.handle('caldav:testConnection', async () => testConnection())
+  ipcMain.handle('caldav:syncCalendarEvents', async (_event, forceRefresh = false) =>
+    syncCalendarEvents({ forceRefresh: Boolean(forceRefresh) })
+  )
+  ipcMain.handle('caldav:createEvent', async (_event, event: CalendarEvent) => createEvent(event))
   ipcMain.handle(
     'caldav:updateEvent',
-    async (_event, event: CalendarEvent, scope: RecurrenceEditScope = 'all') => {
-      return updateEvent(event, scope)
-    }
+    async (_event, event: CalendarEvent, scope: RecurrenceEditScope = 'all') =>
+      updateEvent(event, scope)
   )
-
   ipcMain.handle(
     'caldav:deleteEvent',
-    async (_event, event: CalendarEvent, scope: RecurrenceEditScope = 'all') => {
-      return deleteEvent(event, scope)
-    }
+    async (_event, event: CalendarEvent, scope: RecurrenceEditScope = 'all') =>
+      deleteEvent(event, scope)
   )
+
+  ipcMain.handle('updater:getVersion', () => getAppVersion())
+  ipcMain.handle('updater:check', async () => checkForUpdates())
+  ipcMain.handle('updater:download', async () => downloadUpdate())
+  ipcMain.handle('updater:quitAndInstall', () => {
+    quitAndInstallUpdate()
+  })
 }
 
 app.whenReady().then(() => {
-  // No File/Edit/View chrome — this is a single-window calendar app.
   Menu.setApplicationMenu(null)
 
   if (process.platform === 'darwin') {
@@ -101,6 +114,7 @@ app.whenReady().then(() => {
   }
 
   registerIpc()
+  initAutoUpdater(() => mainWindow)
   createWindow()
 
   app.on('activate', () => {

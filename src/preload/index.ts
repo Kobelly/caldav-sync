@@ -1,12 +1,21 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron'
 import type {
+  AppUpdateInfo,
   CalendarEvent,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
-  RecurrenceEditScope
+  RecurrenceEditScope,
+  UpdateCheckResult
 } from '../shared/types'
+
+export type UpdateProgress = {
+  percent: number
+  transferred: number
+  total: number
+  bytesPerSecond: number
+}
 
 const api = {
   getSettings: (): Promise<CaldavSettings> => ipcRenderer.invoke('settings:get'),
@@ -24,7 +33,29 @@ const api = {
     scope: RecurrenceEditScope = 'all'
   ): Promise<CaldavWriteResult> => ipcRenderer.invoke('caldav:updateEvent', event, scope),
   deleteEvent: (event: CalendarEvent, scope: RecurrenceEditScope = 'all'): Promise<void> =>
-    ipcRenderer.invoke('caldav:deleteEvent', event, scope)
+    ipcRenderer.invoke('caldav:deleteEvent', event, scope),
+
+  getAppVersion: (): Promise<string> => ipcRenderer.invoke('updater:getVersion'),
+  checkForUpdates: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: (): Promise<AppUpdateInfo> => ipcRenderer.invoke('updater:download'),
+  quitAndInstallUpdate: (): Promise<void> => ipcRenderer.invoke('updater:quitAndInstall'),
+
+  onUpdaterEvent: (
+    channel:
+      | 'updater:checking'
+      | 'updater:available'
+      | 'updater:not-available'
+      | 'updater:progress'
+      | 'updater:downloaded'
+      | 'updater:error',
+    listener: (payload: unknown) => void
+  ): (() => void) => {
+    const handler = (_event: IpcRendererEvent, payload: unknown): void => {
+      listener(payload)
+    }
+    ipcRenderer.on(channel, handler)
+    return () => ipcRenderer.removeListener(channel, handler)
+  }
 }
 
 contextBridge.exposeInMainWorld('caldav', api)

@@ -52,7 +52,28 @@ export interface CaldavSettings {
   /** Exclusive end, minutes from midnight (30–1440), 30-min steps */
   workDayEnd: number
   workDays: WeekdayIndex[]
+  /** Check GitHub Releases for a newer AppImage when the app starts */
+  autoCheckUpdates: boolean
+  /** Download updates without asking (still prompts before restart/install) */
+  autoDownloadUpdates: boolean
+  /** Consider GitHub prereleases when checking */
+  allowPrereleaseUpdates: boolean
+  /** Epoch ms of last successful update check (null if never) */
+  lastUpdateCheckAt: number | null
 }
+
+export interface AppUpdateInfo {
+  version: string
+  releaseName?: string | null
+  releaseNotes?: string | null
+  releaseDate?: string
+}
+
+export type UpdateCheckResult =
+  | { status: 'available'; update: AppUpdateInfo; currentVersion: string }
+  | { status: 'not-available'; currentVersion: string }
+  | { status: 'dev-disabled'; currentVersion: string }
+  | { status: 'error'; message: string; currentVersion: string }
 
 export interface CalendarInfo {
   url: string

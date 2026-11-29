@@ -67,7 +67,11 @@ const defaults: CaldavSettings = {
   enabledCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
-  workDays: [...DEFAULT_WORK_DAYS]
+  workDays: [...DEFAULT_WORK_DAYS],
+  autoCheckUpdates: true,
+  autoDownloadUpdates: false,
+  allowPrereleaseUpdates: false,
+  lastUpdateCheckAt: null
 }
 
 export interface CalendarCacheEntry {
@@ -180,7 +184,12 @@ export function getSettings(): CaldavSettings {
     enabledCalendarUrls,
     workDayStart,
     workDayEnd,
-    workDays: normalizeWorkDays(saved?.workDays)
+    workDays: normalizeWorkDays(saved?.workDays),
+    autoCheckUpdates: saved?.autoCheckUpdates !== false,
+    autoDownloadUpdates: Boolean(saved?.autoDownloadUpdates),
+    allowPrereleaseUpdates: Boolean(saved?.allowPrereleaseUpdates),
+    lastUpdateCheckAt:
+      typeof saved?.lastUpdateCheckAt === 'number' ? saved.lastUpdateCheckAt : null
   }
 }
 

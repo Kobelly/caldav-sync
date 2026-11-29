@@ -160,6 +160,10 @@
               <i class="fa-solid fa-business-time" aria-hidden="true"></i>
               Working hours
             </button>
+            <button type="button" class="settings-nav-item" data-settings-section="settings-updates">
+              <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+              Updates
+            </button>
             <button type="button" class="settings-nav-item" data-settings-section="settings-account">
               <i class="fa-solid fa-cloud" aria-hidden="true"></i>
               Account
@@ -170,7 +174,7 @@
         <div class="settings-main">
           <header class="settings-main-header">
             <h1>Settings</h1>
-            <p class="settings-main-sub">Appearance, tags, schedule, and CalDAV connection</p>
+            <p class="settings-main-sub">Appearance, tags, schedule, updates, and CalDAV connection</p>
           </header>
           <div class="settings-scroll" id="settings-scroll">
             <form id="settings-form" class="settings-form">
@@ -223,6 +227,52 @@
                   <legend>Working days</legend>
                   <div class="work-days" id="work-days" role="group" aria-label="Working days"></div>
                 </fieldset>
+              </section>
+
+              <section class="settings-section" id="settings-updates">
+                <h2>Updates</h2>
+                <p class="settings-section-desc">
+                  App version and GitHub release updates for the AppImage.
+                </p>
+                <div class="update-version-card">
+                  <div class="update-version-label">Current version</div>
+                  <div class="update-version-value" id="update-current-version">…</div>
+                  <div class="update-version-meta" id="update-last-check">Not checked yet</div>
+                </div>
+                <div class="settings-toggle-list">
+                  <label class="settings-toggle">
+                    <input id="autoCheckUpdates" name="autoCheckUpdates" type="checkbox" checked />
+                    <span>
+                      <strong>Check for updates on startup</strong>
+                      <small>Looks for a newer release when the app opens</small>
+                    </span>
+                  </label>
+                  <label class="settings-toggle">
+                    <input id="autoDownloadUpdates" name="autoDownloadUpdates" type="checkbox" />
+                    <span>
+                      <strong>Download updates automatically</strong>
+                      <small>Still asks before restarting to install</small>
+                    </span>
+                  </label>
+                  <label class="settings-toggle">
+                    <input
+                      id="allowPrereleaseUpdates"
+                      name="allowPrereleaseUpdates"
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>Include pre-releases</strong>
+                      <small>Also consider GitHub prerelease builds</small>
+                    </span>
+                  </label>
+                </div>
+                <div class="settings-actions update-actions">
+                  <button type="button" id="btn-check-updates" class="text-btn">
+                    <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                    Check for updates
+                  </button>
+                  <p id="update-status" class="update-status" aria-live="polite"></p>
+                </div>
               </section>
 
               <section class="settings-section" id="settings-account">

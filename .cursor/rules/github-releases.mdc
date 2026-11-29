@@ -13,6 +13,7 @@ CachyOS Package Installer tracks **GitHub Releases** AppImage assets.
 - **Updates that work:** AppImage → **From GitHub…** → `https://github.com/Kobelly/caldav-sync`
 - **Drag-and-drop** of a `.AppImage` installs to `~/Applications`, but Package Installer **does not** attach a GitHub source from the file alone. Prefer **From GitHub…** whenever the user cares about update checks.
 - Keep a single clear Linux asset name: `caldav-sync-<version>-x86_64.AppImage` (+ `.sha256`).
+- Always attach `release/latest-linux.yml` so in-app **electron-updater** can find the release.
 
 ## When to publish
 

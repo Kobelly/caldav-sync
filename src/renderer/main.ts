@@ -1,4 +1,5 @@
 import type {
+  AppUpdateInfo,
   CalendarEvent,
   CalendarInfo,
   CaldavSettings,
@@ -6,6 +7,7 @@ import type {
   CaldavWriteResult,
   RecurrenceEditScope,
   ThemeMode,
+  UpdateCheckResult,
   WeekdayIndex
 } from '../shared/types'
 import {
@@ -76,7 +78,11 @@ const defaultSettings = (): CaldavSettings => ({
   enabledCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
-  workDays: [...DEFAULT_WORK_DAYS]
+  workDays: [...DEFAULT_WORK_DAYS],
+  autoCheckUpdates: true,
+  autoDownloadUpdates: false,
+  allowPrereleaseUpdates: false,
+  lastUpdateCheckAt: null
 })
 
 function normalizeTagOrder(raw: unknown): string[] {
@@ -123,7 +129,11 @@ function mergeSettings(raw: Partial<CaldavSettings> | null | undefined): CaldavS
     enabledCalendarUrls,
     workDayStart,
     workDayEnd,
-    workDays: normalizeWorkDays(raw?.workDays)
+    workDays: normalizeWorkDays(raw?.workDays),
+    autoCheckUpdates: raw?.autoCheckUpdates !== false,
+    autoDownloadUpdates: Boolean(raw?.autoDownloadUpdates),
+    allowPrereleaseUpdates: Boolean(raw?.allowPrereleaseUpdates),
+    lastUpdateCheckAt: typeof raw?.lastUpdateCheckAt === 'number' ? raw.lastUpdateCheckAt : null
   }
 }
 
@@ -194,6 +204,21 @@ function api() {
     },
     async deleteEvent(_event: CalendarEvent, _scope: RecurrenceEditScope = 'all'): Promise<void> {
       // browser demo: local-only
+    },
+    async getAppVersion(): Promise<string> {
+      return '0.0.0-dev'
+    },
+    async checkForUpdates(): Promise<UpdateCheckResult> {
+      return { status: 'dev-disabled', currentVersion: '0.0.0-dev' }
+    },
+    async downloadUpdate(): Promise<AppUpdateInfo> {
+      throw new Error('Updates require the packaged Electron app')
+    },
+    async quitAndInstallUpdate(): Promise<void> {
+      // no-op in browser
+    },
+    onUpdaterEvent(): () => void {
+      return () => undefined
     }
   }
 }
@@ -262,6 +287,7 @@ const SETTINGS_SECTIONS = [
   'settings-appearance',
   'settings-tags',
   'settings-schedule',
+  'settings-updates',
   'settings-account'
 ] as const
 const HOUR_HEIGHT_PX = 56
@@ -737,10 +763,138 @@ function bindSettingsScrollSpy(): void {
   for (const section of sections) observer.observe(section)
 }
 
+let appVersionCache = ''
+let updateBusy = false
+
+function formatUpdateCheckedAt(ts: number | null | undefined): string {
+  if (!ts) return 'Not checked yet'
+  try {
+    return `Last checked ${new Date(ts).toLocaleString()}`
+  } catch {
+    return 'Not checked yet'
+  }
+}
+
+function setUpdateStatus(message: string): void {
+  const el = document.getElementById('update-status')
+  if (el) el.textContent = message
+}
+
+async function refreshUpdateSettingsUi(): Promise<void> {
+  const versionEl = document.getElementById('update-current-version')
+  const lastEl = document.getElementById('update-last-check')
+  try {
+    if (!appVersionCache && api().getAppVersion) {
+      appVersionCache = await api().getAppVersion()
+    }
+  } catch {
+    appVersionCache = appVersionCache || 'unknown'
+  }
+  if (versionEl) versionEl.textContent = appVersionCache ? `v${appVersionCache}` : '…'
+  if (lastEl) lastEl.textContent = formatUpdateCheckedAt(settings?.lastUpdateCheckAt)
+}
+
+async function persistUpdateSetting(
+  patch: Partial<
+    Pick<CaldavSettings, 'autoCheckUpdates' | 'autoDownloadUpdates' | 'allowPrereleaseUpdates'>
+  >
+): Promise<void> {
+  settings = await api().saveSettings(patch)
+  await refreshUpdateSettingsUi()
+}
+
+async function promptAndApplyUpdate(update: AppUpdateInfo): Promise<void> {
+  const install = await askConfirm({
+    title: 'Update available',
+    message: `Version ${update.version} is available (you have ${appVersionCache || 'this build'}). Download and install now? The app will restart.`,
+    confirmLabel: 'Update now',
+    cancelLabel: 'Later'
+  })
+  if (!install) {
+    setUpdateStatus(`Update ${update.version} available — install from Settings when ready.`)
+    return
+  }
+  setUpdateStatus(`Downloading ${update.version}…`)
+  setStatus(`Downloading update ${update.version}…`)
+  try {
+    await api().downloadUpdate()
+    const restart = await askConfirm({
+      title: 'Update ready',
+      message: `Version ${update.version} downloaded. Restart now to finish installing?`,
+      confirmLabel: 'Restart',
+      cancelLabel: 'Later'
+    })
+    if (restart) await api().quitAndInstallUpdate()
+    else setUpdateStatus(`Update ${update.version} ready — restart to install.`)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    setUpdateStatus(msg)
+    setError(msg)
+  }
+}
+
+async function runUpdateCheck(opts?: { manual?: boolean }): Promise<void> {
+  if (updateBusy) return
+  if (!api().checkForUpdates) {
+    setUpdateStatus('Updates require the packaged app.')
+    return
+  }
+  updateBusy = true
+  const btn = document.getElementById('btn-check-updates') as HTMLButtonElement | null
+  if (btn) btn.disabled = true
+  setUpdateStatus('Checking for updates…')
+  try {
+    const result = await api().checkForUpdates()
+    settings = await api().getSettings()
+    await refreshUpdateSettingsUi()
+
+    if (result.status === 'available') {
+      setUpdateStatus(`Update ${result.update.version} available.`)
+      if (settings?.autoDownloadUpdates) {
+        setUpdateStatus(`Downloading ${result.update.version}…`)
+        await api().downloadUpdate()
+        const restart = await askConfirm({
+          title: 'Update ready',
+          message: `Version ${result.update.version} downloaded. Restart now to finish installing?`,
+          confirmLabel: 'Restart',
+          cancelLabel: 'Later'
+        })
+        if (restart) await api().quitAndInstallUpdate()
+        else setUpdateStatus(`Update ${result.update.version} ready — restart to install.`)
+      } else {
+        await promptAndApplyUpdate(result.update)
+      }
+    } else if (result.status === 'not-available') {
+      setUpdateStatus('You’re up to date.')
+      if (opts?.manual) setStatus('You’re up to date')
+    } else if (result.status === 'dev-disabled') {
+      setUpdateStatus('Update checks run in the packaged AppImage.')
+    } else {
+      setUpdateStatus(result.message)
+      if (opts?.manual) setError(result.message)
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    setUpdateStatus(msg)
+    if (opts?.manual) setError(msg)
+  } finally {
+    updateBusy = false
+    if (btn) btn.disabled = false
+  }
+}
+
 function fillSettingsForm(data: CaldavSettings): void {
   ;(document.getElementById('serverUrl') as HTMLInputElement).value = data.serverUrl
   ;(document.getElementById('username') as HTMLInputElement).value = data.username
   ;(document.getElementById('password') as HTMLInputElement).value = data.password
+  ;(document.getElementById('autoCheckUpdates') as HTMLInputElement).checked =
+    data.autoCheckUpdates !== false
+  ;(document.getElementById('autoDownloadUpdates') as HTMLInputElement).checked = Boolean(
+    data.autoDownloadUpdates
+  )
+  ;(document.getElementById('allowPrereleaseUpdates') as HTMLInputElement).checked = Boolean(
+    data.allowPrereleaseUpdates
+  )
   applyTheme(data.theme || 'light')
   populateWorkHourSelects(data)
   populateWorkDays(data)
@@ -754,6 +908,7 @@ function fillSettingsForm(data: CaldavSettings): void {
   )
   renderSidebarCalendars()
   renderSettingsTags()
+  void refreshUpdateSettingsUi()
 }
 
 function populateCalendarSelect(calendars: CalendarInfo[], selectedUrl = ''): void {
@@ -3241,6 +3396,37 @@ function bindUi(): void {
   settingsForm.addEventListener('submit', (e) => void onSaveSettings(e))
   bindSettingsScrollSpy()
 
+  document.getElementById('btn-check-updates')?.addEventListener('click', () => {
+    void runUpdateCheck({ manual: true })
+  })
+  document.getElementById('autoCheckUpdates')?.addEventListener('change', (e) => {
+    void persistUpdateSetting({
+      autoCheckUpdates: (e.target as HTMLInputElement).checked
+    })
+  })
+  document.getElementById('autoDownloadUpdates')?.addEventListener('change', (e) => {
+    void persistUpdateSetting({
+      autoDownloadUpdates: (e.target as HTMLInputElement).checked
+    })
+  })
+  document.getElementById('allowPrereleaseUpdates')?.addEventListener('change', (e) => {
+    void persistUpdateSetting({
+      allowPrereleaseUpdates: (e.target as HTMLInputElement).checked
+    })
+  })
+
+  if (api().onUpdaterEvent) {
+    api().onUpdaterEvent('updater:progress', (payload) => {
+      const p = payload as { percent?: number }
+      if (typeof p.percent === 'number') {
+        setUpdateStatus(`Downloading… ${Math.round(p.percent)}%`)
+      }
+    })
+    api().onUpdaterEvent('updater:error', (payload) => {
+      setUpdateStatus(typeof payload === 'string' ? payload : 'Update error')
+    })
+  }
+
   for (const input of settingsForm.querySelectorAll('input[name="theme"]')) {
     input.addEventListener('change', () => {
       const theme = selectedTheme()
@@ -3398,6 +3584,13 @@ async function init(): Promise<void> {
     }
 
     await loadEvents()
+
+    if (settings.autoCheckUpdates !== false) {
+      // Don't block calendar load; check after first paint.
+      window.setTimeout(() => {
+        void runUpdateCheck({ manual: false })
+      }, 1500)
+    }
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err))
   }

@@ -1,11 +1,20 @@
 import type {
+  AppUpdateInfo,
   CalendarEvent,
   CalendarInfo,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
-  RecurrenceEditScope
+  RecurrenceEditScope,
+  UpdateCheckResult
 } from '../shared/types'
+
+export type UpdateProgress = {
+  percent: number
+  transferred: number
+  total: number
+  bytesPerSecond: number
+}
 
 export interface CaldavApi {
   getSettings: () => Promise<CaldavSettings>
@@ -19,6 +28,20 @@ export interface CaldavApi {
     scope?: RecurrenceEditScope
   ) => Promise<CaldavWriteResult>
   deleteEvent: (event: CalendarEvent, scope?: RecurrenceEditScope) => Promise<void>
+  getAppVersion: () => Promise<string>
+  checkForUpdates: () => Promise<UpdateCheckResult>
+  downloadUpdate: () => Promise<AppUpdateInfo>
+  quitAndInstallUpdate: () => Promise<void>
+  onUpdaterEvent: (
+    channel:
+      | 'updater:checking'
+      | 'updater:available'
+      | 'updater:not-available'
+      | 'updater:progress'
+      | 'updater:downloaded'
+      | 'updater:error',
+    listener: (payload: unknown) => void
+  ) => () => void
 }
 
 declare global {
