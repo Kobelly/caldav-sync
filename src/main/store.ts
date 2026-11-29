@@ -1,4 +1,7 @@
+import { app } from 'electron'
 import Store from 'electron-store'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { dirname, join } from 'path'
 import type { CalendarEvent, CaldavSettings, WeekdayIndex } from '../shared/types'
 import {
   DEFAULT_WORK_DAYS,
@@ -82,18 +85,196 @@ export interface CalendarCacheEntry {
   events: CalendarEvent[]
 }
 
+const STORE_NAME = 'caldav-client'
+const CACHE_FILE = 'calendar-cache.json'
+const LEGACY_USER_DATA_NAMES = ['caldav-client']
+
 const store = new Store<{
   settings: CaldavSettings
   /** Legacy per-month cache; cleared on read when migrating. */
   eventCache?: Record<string, unknown>
-  calendarCache: CalendarCacheEntry | null
+  /** Legacy embedded cache; migrated to calendar-cache.json then cleared. */
+  calendarCache?: CalendarCacheEntry | null
 }>({
-  name: 'caldav-client',
+  name: STORE_NAME,
   defaults: {
-    settings: defaults,
-    calendarCache: null
+    settings: defaults
   }
 })
+
+let memoryCache: CalendarCacheEntry | null | undefined
+let didMigrateLegacy = false
+let didMigrateEmbedded = false
+
+function userDataPath(): string {
+  return app.getPath('userData')
+}
+
+function cacheFilePath(root = userDataPath()): string {
+  return join(root, CACHE_FILE)
+}
+
+function legacyStorePath(root: string): string {
+  return join(root, `${STORE_NAME}.json`)
+}
+
+function parseCacheEntry(raw: unknown): CalendarCacheEntry | null {
+  if (!raw || typeof raw !== 'object') return null
+  const entry = raw as CalendarCacheEntry
+  if (typeof entry.fingerprint !== 'string' || !entry.fingerprint) return null
+  if (!Array.isArray(entry.events)) return null
+  if (typeof entry.rangeStart !== 'string' || typeof entry.rangeEnd !== 'string') return null
+  if (typeof entry.fetchedAt !== 'number' || !Number.isFinite(entry.fetchedAt)) return null
+  return {
+    fingerprint: entry.fingerprint,
+    fetchedAt: entry.fetchedAt,
+    rangeStart: entry.rangeStart,
+    rangeEnd: entry.rangeEnd,
+    events: entry.events
+  }
+}
+
+function readCacheFile(filePath: string): CalendarCacheEntry | null {
+  try {
+    if (!existsSync(filePath)) return null
+    return parseCacheEntry(JSON.parse(readFileSync(filePath, 'utf8')))
+  } catch {
+    return null
+  }
+}
+
+function writeCacheFile(entry: CalendarCacheEntry): void {
+  const filePath = cacheFilePath()
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(entry), 'utf8')
+  renameSync(tmp, filePath)
+}
+
+function deleteCacheFile(root = userDataPath()): void {
+  const filePath = cacheFilePath(root)
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath)
+  } catch {
+    // ignore
+  }
+}
+
+function sameAccountSettings(a: CaldavSettings, b: CaldavSettings): boolean {
+  return (
+    a.serverUrl.replace(/\/+$/, '') === b.serverUrl.replace(/\/+$/, '') &&
+    a.username === b.username &&
+    a.password === b.password
+  )
+}
+
+/** One-time: pull settings/cache from older Electron userData dirs (name rename). */
+function migrateLegacyUserData(): void {
+  if (didMigrateLegacy) return
+  didMigrateLegacy = true
+
+  const currentRoot = userDataPath()
+  const appData = app.getPath('appData')
+  const currentSettings = store.get('settings')
+  const currentHasCreds = Boolean(
+    currentSettings?.serverUrl && currentSettings?.username && currentSettings?.password
+  )
+
+  for (const name of LEGACY_USER_DATA_NAMES) {
+    const legacyRoot = join(appData, name)
+    if (legacyRoot === currentRoot) continue
+    if (!existsSync(legacyRoot)) continue
+
+    const legacyStoreFile = legacyStorePath(legacyRoot)
+    const legacyEmbedded = (() => {
+      try {
+        if (!existsSync(legacyStoreFile)) return null
+        return JSON.parse(readFileSync(legacyStoreFile, 'utf8')) as {
+          settings?: CaldavSettings
+          calendarCache?: CalendarCacheEntry | null
+        }
+      } catch {
+        return null
+      }
+    })()
+
+    if (!currentHasCreds && legacyEmbedded?.settings) {
+      try {
+        store.set('settings', { ...defaults, ...legacyEmbedded.settings })
+      } catch {
+        // ignore
+      }
+    }
+
+    const legacyFileCache = readCacheFile(cacheFilePath(legacyRoot))
+    const legacyCache =
+      legacyFileCache || parseCacheEntry(legacyEmbedded?.calendarCache ?? null)
+    if (!legacyCache) continue
+    if (readCacheFile(cacheFilePath(currentRoot))) continue
+
+    const saved = store.get('settings')
+    const settings: CaldavSettings = { ...defaults, ...saved }
+    if (!settings.serverUrl || !settings.username || !settings.password) continue
+
+    const urls =
+      Array.isArray(settings.enabledCalendarUrls) && settings.enabledCalendarUrls.length > 0
+        ? settings.enabledCalendarUrls
+        : settings.calendarUrl
+          ? [settings.calendarUrl]
+          : []
+    const fingerprint = [
+      settings.serverUrl.replace(/\/+$/, ''),
+      settings.username,
+      ...[...urls].sort()
+    ].join('|')
+
+    const legacySettings = legacyEmbedded?.settings
+      ? { ...defaults, ...legacyEmbedded.settings }
+      : null
+    const accountMatches = legacySettings ? sameAccountSettings(settings, legacySettings) : false
+    if (legacyCache.fingerprint !== fingerprint && !accountMatches) continue
+
+    try {
+      const entry =
+        legacyCache.fingerprint === fingerprint
+          ? legacyCache
+          : { ...legacyCache, fingerprint }
+      writeCacheFile(entry)
+      memoryCache = entry
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function migrateEmbeddedStoreCache(): void {
+  if (didMigrateEmbedded) return
+  didMigrateEmbedded = true
+  if (store.get('eventCache')) {
+    store.delete('eventCache')
+  }
+  const embedded = parseCacheEntry(store.get('calendarCache') ?? null)
+  if (!embedded) {
+    if (store.has('calendarCache')) store.delete('calendarCache')
+    return
+  }
+  if (!readCacheFile(cacheFilePath())) {
+    try {
+      writeCacheFile(embedded)
+      memoryCache = embedded
+    } catch {
+      // keep embedded as fallback until file write works
+      didMigrateEmbedded = false
+      return
+    }
+  }
+  store.delete('calendarCache')
+}
+
+function ensureCacheMigrated(): void {
+  migrateLegacyUserData()
+  migrateEmbeddedStoreCache()
+}
 
 export function eventCacheFingerprint(settings: CaldavSettings = getSettings()): string {
   const urls =
@@ -109,18 +290,31 @@ export function eventCacheFingerprint(settings: CaldavSettings = getSettings()):
   ].join('|')
 }
 
+function cacheMatchesFingerprint(
+  entry: CalendarCacheEntry,
+  fingerprint: string
+): boolean {
+  if (entry.fingerprint === fingerprint) return true
+  // Allow account-level reuse when calendar URL set only changed order/content slightly:
+  // fingerprint is authoritative; mismatch = no match.
+  return false
+}
+
 export function getCachedCalendar(
   fingerprint = eventCacheFingerprint()
 ): CalendarCacheEntry | null {
-  // Drop legacy month-keyed cache if present
-  if (store.get('eventCache')) {
-    store.delete('eventCache')
+  ensureCacheMigrated()
+
+  if (memoryCache === undefined) {
+    memoryCache = readCacheFile(cacheFilePath())
   }
-  const entry = store.get('calendarCache')
-  if (!entry || entry.fingerprint !== fingerprint) return null
-  if (!Array.isArray(entry.events)) return null
-  if (!entry.rangeStart || !entry.rangeEnd) return null
-  return entry
+  if (!memoryCache) {
+    // Last-resort: legacy key still present if file migrate failed
+    memoryCache = parseCacheEntry(store.get('calendarCache') ?? null)
+  }
+  if (!memoryCache) return null
+  if (!cacheMatchesFingerprint(memoryCache, fingerprint)) return null
+  return memoryCache
 }
 
 export function setCachedCalendar(
@@ -129,6 +323,7 @@ export function setCachedCalendar(
   rangeEnd: Date,
   fingerprint = eventCacheFingerprint()
 ): CalendarCacheEntry {
+  ensureCacheMigrated()
   const entry: CalendarCacheEntry = {
     fingerprint,
     fetchedAt: Date.now(),
@@ -136,25 +331,38 @@ export function setCachedCalendar(
     rangeEnd: rangeEnd.toISOString(),
     events
   }
-  store.set('calendarCache', entry)
-  store.delete('eventCache')
+  writeCacheFile(entry)
+  memoryCache = entry
+  if (store.has('calendarCache')) store.delete('calendarCache')
+  if (store.get('eventCache')) store.delete('eventCache')
   return entry
 }
 
 export function clearEventCache(): void {
-  store.set('calendarCache', null)
-  store.delete('eventCache')
+  memoryCache = null
+  deleteCacheFile()
+  if (store.has('calendarCache')) store.delete('calendarCache')
+  if (store.get('eventCache')) store.delete('eventCache')
 }
 
-/** Drop cache for the current account fingerprint (after writes / account change). */
+/**
+ * After local writes, keep serving disk cache but mark it stale so the next
+ * soft/auto refresh revalidates instead of wiping the local copy on quit.
+ */
 export function invalidateEventCache(fingerprint = eventCacheFingerprint()): void {
-  const entry = store.get('calendarCache')
-  if (entry?.fingerprint === fingerprint) {
-    store.set('calendarCache', null)
+  const entry = getCachedCalendar(fingerprint)
+  if (!entry) return
+  const stale: CalendarCacheEntry = { ...entry, fetchedAt: 0 }
+  try {
+    writeCacheFile(stale)
+    memoryCache = stale
+  } catch {
+    clearEventCache()
   }
 }
 
 export function getSettings(): CaldavSettings {
+  ensureCacheMigrated()
   const saved = store.get('settings')
   const workDayStart = normalizeWorkMinutes(
     saved?.workDayStart,

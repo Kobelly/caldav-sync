@@ -2421,7 +2421,8 @@ function setupAutoRefresh(): void {
   if (autoRefreshTimer) clearInterval(autoRefreshTimer)
   autoRefreshTimer = setInterval(() => {
     if (!canAutoRefresh()) return
-    void loadEvents(true)
+    // Soft refresh: main returns disk cache when fresh, otherwise revalidates.
+    void loadEvents(false)
   }, AUTO_REFRESH_MS)
 }
 
@@ -3184,13 +3185,18 @@ async function loadEvents(forceRefresh = false): Promise<void> {
   setError(null)
 
   syncInFlight = (async () => {
+    let revalidateFromCache = false
     try {
       const result = await api().syncCalendarEvents(forceRefresh)
       events = mergeRemoteWithDirty(result.events)
       calendarLoaded = true
-      lastSyncedAt = result.fetchedAt || Date.now()
+      lastSyncedAt = result.fetchedAt > 0 ? result.fetchedAt : Date.now()
       await pruneTagSettingsToDiscovered()
       renderCalendar()
+      revalidateFromCache =
+        !forceRefresh &&
+        result.fromCache &&
+        (result.fetchedAt <= 0 || Date.now() - result.fetchedAt >= AUTO_REFRESH_MS)
     } catch (err) {
       if (!calendarLoaded && dirtyUids.size === 0) events = []
       renderCalendar()
@@ -3200,6 +3206,7 @@ async function loadEvents(forceRefresh = false): Promise<void> {
       syncInFlight = null
       updateSyncIndicator()
     }
+    if (revalidateFromCache) void loadEvents(true)
   })()
 
   await syncInFlight
@@ -3533,7 +3540,8 @@ function bindUi(): void {
 
   window.addEventListener('focus', () => {
     if (!canAutoRefresh()) return
-    void loadEvents(true)
+    if (Date.now() - lastSyncedAt < AUTO_REFRESH_MS) return
+    void loadEvents(false)
   })
 
   rangeScroll.addEventListener(

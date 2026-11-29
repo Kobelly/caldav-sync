@@ -438,16 +438,17 @@ export async function syncCalendarEvents(
   if (urls.length === 0) return empty()
 
   const fingerprint = eventCacheFingerprint(settings)
-  if (!options.forceRefresh) {
-    const cached = getCachedCalendar(fingerprint)
-    if (cached) {
-      return {
-        events: cached.events,
-        fromCache: true,
-        fetchedAt: cached.fetchedAt,
-        rangeStart: cached.rangeStart,
-        rangeEnd: cached.rangeEnd
-      }
+  const cached = getCachedCalendar(fingerprint)
+
+  // Always prefer a local copy for soft loads so AppImage launches paint instantly.
+  // Renderer revalidates in the background when the copy is older than CACHE_MAX_AGE_MS.
+  if (!options.forceRefresh && cached) {
+    return {
+      events: cached.events,
+      fromCache: true,
+      fetchedAt: cached.fetchedAt,
+      rangeStart: cached.rangeStart,
+      rangeEnd: cached.rangeEnd
     }
   }
 
@@ -466,7 +467,6 @@ export async function syncCalendarEvents(
       rangeEnd: entry.rangeEnd
     }
   } catch (err) {
-    const cached = getCachedCalendar(fingerprint)
     if (cached) {
       return {
         events: cached.events,
