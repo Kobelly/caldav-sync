@@ -383,6 +383,8 @@ let writePumpRunning = false
 let calendarSyncing = false
 let hydrateAfterWritesTimer: ReturnType<typeof setTimeout> | null = null
 let hydrateAfterWritesNeeded = false
+let navHydrateTimer: ReturnType<typeof setTimeout> | null = null
+let navHydrateSeq = 0
 let calendarLoaded = false
 let lastSyncedAt = 0
 let syncInFlight: Promise<void> | null = null
@@ -3206,13 +3208,13 @@ function visibleQueryRange(): { start: Date; end: Date } {
   }
 }
 
-async function hydrateEventsFromStore(): Promise<void> {
+async function hydrateEventsFromStore(opts: { pruneTags?: boolean } = {}): Promise<void> {
   const { start, end } = visibleQueryRange()
   const result = await api().getCalendarEvents(start.toISOString(), end.toISOString())
   events = mergeRemoteWithDirty(result.events)
   calendarLoaded = true
   if (result.lastSyncAt && result.lastSyncAt > 0) lastSyncedAt = result.lastSyncAt
-  await pruneTagSettingsToDiscovered()
+  if (opts.pruneTags !== false) await pruneTagSettingsToDiscovered()
   renderCalendar()
 }
 
@@ -3283,22 +3285,30 @@ async function loadEvents(forceRefresh = false): Promise<void> {
   await syncInBackground(forceRefresh)
 }
 
-/** Soft sync when navigating — re-query local range; background sync if stale. */
+/**
+ * Navigation: paint the new range immediately from in-memory events, then
+ * refresh from the local object store in the background. Never block on network.
+ */
 function ensureCalendarReady(): void {
-  void (async () => {
-    try {
-      await hydrateEventsFromStore()
-    } catch {
-      renderCalendar()
-    }
-    if (!calendarLoaded) {
-      void syncInBackground(false)
-      return
-    }
-    if (Date.now() - lastSyncedAt >= AUTO_REFRESH_MS && canAutoRefresh()) {
-      void syncInBackground(false)
-    }
-  })()
+  renderCalendar()
+  const seq = ++navHydrateSeq
+  if (navHydrateTimer) clearTimeout(navHydrateTimer)
+  navHydrateTimer = setTimeout(() => {
+    navHydrateTimer = null
+    void (async () => {
+      if (seq !== navHydrateSeq) return
+      try {
+        await hydrateEventsFromStore({ pruneTags: false })
+      } catch {
+        // Keep the instant paint
+      }
+      if (seq !== navHydrateSeq) return
+      // Only pull from the network if we have never synced this session.
+      if (!calendarLoaded || lastSyncedAt <= 0) {
+        void syncInBackground(false)
+      }
+    })()
+  }, 16)
 }
 
 async function onTestConnection(): Promise<void> {
