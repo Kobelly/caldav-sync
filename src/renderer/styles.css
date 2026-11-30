@@ -1969,6 +1969,17 @@ html[data-theme='dark'] .event-chip.tag-colored {
   background: var(--bg-elevated);
 }
 
+.tag-merge-editor .tag-color-btn {
+  box-sizing: border-box;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
 .account-editor.hidden {
   display: none;
 }

@@ -215,10 +215,18 @@
                       <span class="field-label">Display name</span>
                       <input id="tag-merge-label" type="text" placeholder="Work" />
                     </label>
-                    <label>
-                      <span class="field-label">Color</span>
-                      <input id="tag-merge-color" type="color" value="#60a5fa" />
-                    </label>
+                    <div>
+                      <div class="field-label">Color</div>
+                      <button
+                        type="button"
+                        id="tag-merge-color-btn"
+                        class="tag-color-btn"
+                        style="background: #60a5fa"
+                        title="Pick merge color"
+                        aria-label="Pick merge color"
+                      ></button>
+                      <input type="hidden" id="tag-merge-color" value="#60a5fa" />
+                    </div>
                   </div>
                   <div class="tag-merge-members" id="tag-merge-members"></div>
                   <div class="settings-actions">

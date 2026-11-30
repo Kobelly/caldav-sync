@@ -500,6 +500,8 @@ let dragMoved = false
 /** In-app tag color popover target (native `<input type=color>` cancels on Linux focus loss). */
 let colorPickerTag: string | null = null
 let colorPickerAnchor: HTMLElement | null = null
+/** `tag` commits to settings.tagColors; `merge` updates the merge-editor swatch only. */
+let colorPickerMode: 'tag' | 'merge' = 'tag'
 type AppPromptAction = {
   id: string
   label: string
@@ -1545,10 +1547,22 @@ async function onSaveAccount(): Promise<void> {
   }
 }
 
+function setTagMergeColorDraft(hex: string): void {
+  const normalized = normalizeHexColor(hex) || CAL_COLORS[0]
+  const hidden = document.getElementById('tag-merge-color') as HTMLInputElement | null
+  const btn = document.getElementById('tag-merge-color-btn') as HTMLButtonElement | null
+  if (hidden) hidden.value = normalized
+  if (btn) {
+    btn.style.background = normalized
+    btn.title = `Color ${normalized}`
+    btn.setAttribute('aria-label', `Pick merge color (${normalized})`)
+  }
+}
+
 function resetTagMergeEditor(): void {
   editingMergeId = null
   ;(document.getElementById('tag-merge-label') as HTMLInputElement).value = ''
-  ;(document.getElementById('tag-merge-color') as HTMLInputElement).value = CAL_COLORS[0]
+  setTagMergeColorDraft(CAL_COLORS[0])
   const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
   if (host) host.innerHTML = ''
 }
@@ -1610,8 +1624,7 @@ function renderTagMergeList(): void {
 function openTagMergeEditor(merge: TagMerge): void {
   editingMergeId = merge.id
   ;(document.getElementById('tag-merge-label') as HTMLInputElement).value = merge.label
-  ;(document.getElementById('tag-merge-color') as HTMLInputElement).value =
-    normalizeHexColor(merge.color) || CAL_COLORS[0]
+  setTagMergeColorDraft(normalizeHexColor(merge.color) || CAL_COLORS[0])
   const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
   if (!host) return
   host.innerHTML = ''
@@ -2171,6 +2184,7 @@ async function commitTagColor(tag: string, color: string): Promise<void> {
 function closeTagColorPicker(): void {
   colorPickerTag = null
   colorPickerAnchor = null
+  colorPickerMode = 'tag'
   tagColorPicker.classList.add('hidden')
   tagColorPicker.setAttribute('hidden', '')
   tagColorPicker.setAttribute('aria-hidden', 'true')
@@ -2190,6 +2204,17 @@ function positionTagColorPicker(anchor: HTMLElement): void {
   tagColorPicker.style.top = `${Math.round(top)}px`
 }
 
+function applyColorPickerSelection(hex: string): void {
+  const color = normalizeHexColor(hex) || hex
+  if (colorPickerMode === 'merge') {
+    setTagMergeColorDraft(color)
+    closeTagColorPicker()
+    return
+  }
+  if (!colorPickerTag) return
+  void commitTagColor(colorPickerTag, color).then(() => closeTagColorPicker())
+}
+
 function renderTagColorPresets(active: string): void {
   tagColorPresets.innerHTML = ''
   for (const color of uniqueColorPresets()) {
@@ -2202,8 +2227,8 @@ function renderTagColorPresets(active: string): void {
     btn.setAttribute('aria-label', `Use ${color}`)
     if (color === active) btn.classList.add('active')
     btn.addEventListener('click', () => {
-      if (!colorPickerTag) return
-      void commitTagColor(colorPickerTag, color).then(() => closeTagColorPicker())
+      if (!colorPickerTag && colorPickerMode !== 'merge') return
+      applyColorPickerSelection(color)
     })
     tagColorPresets.appendChild(btn)
   }
@@ -2211,7 +2236,24 @@ function renderTagColorPresets(active: string): void {
 
 function openTagColorPicker(tag: string, anchor: HTMLElement): void {
   const current = normalizeHexColor(colorForTag(tag)) || CAL_COLORS[0]
+  colorPickerMode = 'tag'
   colorPickerTag = tag
+  colorPickerAnchor = anchor
+  tagColorHex.value = current
+  renderTagColorPresets(current)
+  tagColorPicker.classList.remove('hidden')
+  tagColorPicker.removeAttribute('hidden')
+  tagColorPicker.setAttribute('aria-hidden', 'false')
+  positionTagColorPicker(anchor)
+  tagColorHex.focus()
+  tagColorHex.select()
+}
+
+function openMergeColorPicker(anchor: HTMLElement): void {
+  const hidden = document.getElementById('tag-merge-color') as HTMLInputElement | null
+  const current = normalizeHexColor(hidden?.value || '') || CAL_COLORS[0]
+  colorPickerMode = 'merge'
+  colorPickerTag = '__merge_draft__'
   colorPickerAnchor = anchor
   tagColorHex.value = current
   renderTagColorPresets(current)
@@ -4341,14 +4383,26 @@ function bindUi(): void {
   tagColorHex.addEventListener('input', () => {
     if (!colorPickerTag) return
     const hex = normalizeHexColor(tagColorHex.value)
-    if (hex) previewTagColor(colorPickerTag, hex)
+    if (!hex) return
+    if (colorPickerMode === 'merge') {
+      const btn = document.getElementById('tag-merge-color-btn') as HTMLButtonElement | null
+      if (btn) btn.style.background = hex
+      return
+    }
+    previewTagColor(colorPickerTag, hex)
   })
   tagColorHex.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || !colorPickerTag) return
     e.preventDefault()
     const hex = normalizeHexColor(tagColorHex.value)
     if (!hex) return
-    void commitTagColor(colorPickerTag, hex).then(() => closeTagColorPicker())
+    applyColorPickerSelection(hex)
+  })
+
+  document.getElementById('tag-merge-color-btn')?.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    openMergeColorPicker(e.currentTarget as HTMLElement)
   })
 
   document.addEventListener('keydown', (e) => {
