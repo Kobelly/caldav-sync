@@ -2629,6 +2629,10 @@ select:focus {
   margin-bottom: 0.3rem;
 }
 
+.event-detail-calendar-field select {
+  width: 100%;
+}
+
 .event-detail-tags {
   display: flex;
   flex-wrap: wrap;
@@ -2643,11 +2647,27 @@ select:focus {
   gap: 0.3rem;
   padding: 0.18rem 0.45rem;
   border-radius: 999px;
+  border: 1px solid var(--border);
+  font: inherit;
   font-size: 0.72rem;
   font-weight: 650;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: transparent;
+  color: var(--muted);
   max-width: 100%;
+  cursor: pointer;
+}
+
+.event-detail-tag:hover,
+.event-detail-tag:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+  outline: none;
+}
+
+.event-detail-tag.active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
 }
 
 .event-detail-tag .swatch {
@@ -2655,6 +2675,37 @@ select:focus {
   height: 8px;
   border-radius: 2px;
   flex-shrink: 0;
+}
+
+.event-detail-tag-add {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+  align-items: center;
+}
+
+.event-detail-tag-add input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.35rem 0.55rem;
+  font-size: 0.82rem;
+}
+
+.event-detail-tag-add button {
+  flex-shrink: 0;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.event-detail-tag-add button:hover {
+  border-color: var(--accent);
 }
 
 .event-detail-empty {

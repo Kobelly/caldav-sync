@@ -2859,6 +2859,9 @@ function toggleEventTag(uid: string, uiKey: string): void {
   } else {
     ignoreScrollMenuClose = false
   }
+  if (detailEventUid === uid) {
+    fillDetailTagsAndAlarms(events[idx])
+  }
   const scope = isRecurrenceInstance(uid) ? 'this' : 'all'
   void persistEvent(events[idx], events[idx].href ? 'update' : 'create', scope)
 }
@@ -3233,27 +3236,147 @@ function readDetailTimes(allDay: boolean): { start: Date; end: Date } {
   return { start, end }
 }
 
+function populateDetailCalendarSelect(selectedUrl: string, locked: boolean): void {
+  const sel = document.getElementById('detail-calendar-url') as HTMLSelectElement | null
+  if (!sel) return
+  sel.innerHTML = ''
+  sel.disabled = locked
+
+  const nameByUrl = new Map(knownCalendars.map((c) => [c.url, c.displayName]))
+  const accountsById = new Map((settings?.accounts || []).map((a) => [a.id, a]))
+  const seen = new Set<string>()
+  const add = (url: string, label: string) => {
+    if (!url || seen.has(url)) return
+    seen.add(url)
+    const opt = document.createElement('option')
+    opt.value = url
+    opt.textContent = calendarIsShown(url) ? label : `${label} (hidden)`
+    sel.appendChild(opt)
+  }
+
+  for (const acc of settings?.accounts || []) {
+    const title = accountDisplayTitle(acc)
+    for (const url of acc.enabledCalendarUrls) {
+      add(
+        url,
+        calendarOptionLabel(
+          title,
+          nameByUrl.get(url) ||
+            (acc.calendarUrl === url ? acc.calendarDisplayName : '') ||
+            'Calendar'
+        )
+      )
+    }
+    if (acc.calendarUrl) {
+      add(
+        acc.calendarUrl,
+        calendarOptionLabel(
+          title,
+          nameByUrl.get(acc.calendarUrl) || acc.calendarDisplayName || 'Calendar'
+        )
+      )
+    }
+  }
+  for (const cal of knownCalendars) {
+    const acc = cal.accountId ? accountsById.get(cal.accountId) : undefined
+    const prefix = acc ? accountDisplayTitle(acc) : cal.accountLabel || ''
+    add(cal.url, calendarOptionLabel(prefix, cal.displayName))
+  }
+
+  const preferred = selectedUrl || writeTargetCalendarUrl()
+  if (preferred && !seen.has(preferred)) {
+    const acc = accountForUrl(preferred)
+    const title = acc ? accountDisplayTitle(acc) : ''
+    add(
+      preferred,
+      calendarOptionLabel(title, nameByUrl.get(preferred) || 'Calendar')
+    )
+  }
+
+  if (sel.options.length === 0) {
+    const opt = document.createElement('option')
+    opt.value = ''
+    opt.textContent = 'No calendars'
+    sel.appendChild(opt)
+  }
+
+  sel.value = preferred && [...sel.options].some((o) => o.value === preferred) ? preferred : sel.options[0]?.value || ''
+}
+
 function fillDetailTagsAndAlarms(ev: CalendarEvent): void {
   const tagsHost = document.getElementById('detail-tags') as HTMLDivElement
   tagsHost.innerHTML = ''
-  const tags = orderedTagsForEvent(ev)
-  if (tags.length === 0) {
+  const known = currentTagOrderList()
+  const activeKeys = new Set(
+    settings
+      ? (ev.categories || [])
+          .map((raw) => raw.trim())
+          .filter(Boolean)
+          .map((raw) => resolveTagDisplay(raw, ev, settings!).key)
+      : (ev.categories || []).map((t) => t.trim()).filter(Boolean)
+  )
+
+  if (known.length === 0 && activeKeys.size === 0) {
     const empty = document.createElement('div')
     empty.className = 'event-detail-empty'
-    empty.textContent = 'No tags — right-click event to add'
+    empty.textContent = 'No tags yet — type one below'
     tagsHost.appendChild(empty)
-  } else {
-    for (const tag of tags) {
-      const chip = document.createElement('span')
-      chip.className = 'event-detail-tag'
-      const swatch = document.createElement('span')
-      swatch.className = 'swatch'
-      swatch.style.background = colorForTag(tag)
-      chip.append(swatch, document.createTextNode(tagDisplayLabel(tag)))
-      tagsHost.appendChild(chip)
+    return
+  }
+
+  for (const tag of known) {
+    const isActive = activeKeys.has(tag)
+    const chip = document.createElement('button')
+    chip.type = 'button'
+    chip.className = isActive ? 'event-detail-tag active' : 'event-detail-tag'
+    chip.setAttribute('aria-pressed', isActive ? 'true' : 'false')
+    const swatch = document.createElement('span')
+    swatch.className = 'swatch'
+    swatch.style.background = colorForTag(tag)
+    chip.append(swatch, document.createTextNode(tagDisplayLabel(tag)))
+    chip.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      toggleEventTag(ev.uid, tag)
+    })
+    tagsHost.appendChild(chip)
+  }
+}
+
+async function addDetailTagFromInput(): Promise<void> {
+  if (!detailEventUid) return
+  const input = document.getElementById('detail-tag-input') as HTMLInputElement | null
+  if (!input) return
+  const name = input.value.trim()
+  if (!name) return
+  input.value = ''
+
+  const idx = events.findIndex((e) => e.uid === detailEventUid)
+  if (idx < 0) return
+  const ev = events[idx]
+  const cats = new Set(ev.categories || [])
+  const already = [...cats].some((c) => c.toLowerCase() === name.toLowerCase())
+  if (!already) cats.add(name)
+  events[idx] = { ...ev, categories: [...cats] }
+  markDirty(detailEventUid)
+
+  if (settings) {
+    const order = [...(settings.tagOrder || [])]
+    if (!order.some((t) => t.toLowerCase() === name.toLowerCase())) {
+      order.push(name)
+      try {
+        settings = await api().saveSettings({ tagOrder: order })
+      } catch {
+        /* keep local tag on event even if prefs save fails */
+      }
     }
   }
 
+  const scope = isRecurrenceInstance(detailEventUid) ? 'this' : 'all'
+  void persistEvent(events[idx], events[idx].href ? 'update' : 'create', scope)
+  fillDetailTagsAndAlarms(events[idx])
+  renderCalendar()
+  renderSidebarTags()
 }
 
 function closeEventDetail(): void {
@@ -3310,7 +3433,10 @@ function openEventDetail(uid: string): void {
   }
 
   btnDeleteDetail.classList.toggle('hidden', detailIsNew)
+  populateDetailCalendarSelect(ev.calendarUrl || writeTargetCalendarUrl(), Boolean(ev.href))
   fillDetailTagsAndAlarms(ev)
+  const tagInput = document.getElementById('detail-tag-input') as HTMLInputElement | null
+  if (tagInput) tagInput.value = ''
 
   eventDetail.classList.remove('hidden')
   eventDetail.removeAttribute('hidden')
@@ -3321,6 +3447,7 @@ function openCreateEventDetail(start: Date, end: Date): void {
   closeEventContextMenu()
   closeTagColorPicker()
   const uid = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const calendarUrl = writeTargetCalendarUrl() || undefined
   const ev: CalendarEvent = {
     uid,
     summary: '',
@@ -3328,7 +3455,7 @@ function openCreateEventDetail(start: Date, end: Date): void {
     end: end.toISOString(),
     allDay: false,
     categories: [],
-    calendarUrl: writeTargetCalendarUrl() || undefined
+    calendarUrl
   }
   events.push(ev)
   markDirty(uid)
@@ -3348,7 +3475,10 @@ function openCreateEventDetail(start: Date, end: Date): void {
   ;(document.getElementById('detail-description') as HTMLTextAreaElement).value = ''
   ;(document.getElementById('detail-recurring-badge') as HTMLElement).classList.add('hidden')
   btnDeleteDetail.classList.add('hidden')
+  populateDetailCalendarSelect(calendarUrl || '', false)
   fillDetailTagsAndAlarms(ev)
+  const tagInput = document.getElementById('detail-tag-input') as HTMLInputElement | null
+  if (tagInput) tagInput.value = ''
 
   eventDetail.classList.remove('hidden')
   eventDetail.removeAttribute('hidden')
@@ -3368,6 +3498,8 @@ async function applyEventDetail(event: Event): Promise<void> {
   const description = (
     document.getElementById('detail-description') as HTMLTextAreaElement
   ).value.trim()
+  const calendarSel = document.getElementById('detail-calendar-url') as HTMLSelectElement | null
+  const calendarUrl = calendarSel && !calendarSel.disabled ? calendarSel.value.trim() : ''
   const { start, end } = readDetailTimes(allDay)
 
   let scope: RecurrenceEditScope = 'all'
@@ -3384,7 +3516,8 @@ async function applyEventDetail(event: Event): Promise<void> {
     end: end.toISOString(),
     allDay,
     location: location || undefined,
-    description: description || undefined
+    description: description || undefined,
+    calendarUrl: calendarUrl || events[idx].calendarUrl
   }
   events[idx] = next
   markDirty(next.uid)
@@ -4562,6 +4695,21 @@ function bindUi(): void {
   eventDetailForm.addEventListener('submit', (e) => void applyEventDetail(e))
   document.getElementById('detail-allday')?.addEventListener('change', (e) => {
     syncDetailTimeInputs((e.target as HTMLInputElement).checked)
+  })
+  document.getElementById('detail-calendar-url')?.addEventListener('change', (e) => {
+    if (!detailEventUid) return
+    const idx = events.findIndex((ev) => ev.uid === detailEventUid)
+    if (idx < 0) return
+    const url = (e.target as HTMLSelectElement).value.trim()
+    events[idx] = { ...events[idx], calendarUrl: url || undefined }
+  })
+  document.getElementById('btn-detail-add-tag')?.addEventListener('click', () => {
+    void addDetailTagFromInput()
+  })
+  document.getElementById('detail-tag-input')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    void addDetailTagFromInput()
   })
   btnAppPromptClose.addEventListener('click', () => closeAppPrompt(null))
   let appPromptBackdropPointer = false

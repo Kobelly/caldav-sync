@@ -505,6 +505,11 @@
                 </div>
               </div>
 
+              <label class="event-detail-calendar-field">
+                <span class="field-label">Calendar</span>
+                <select id="detail-calendar-url" name="calendarUrl"></select>
+              </label>
+
               <label class="event-detail-location-field">
                 <span class="field-label">Location</span>
                 <input
@@ -528,6 +533,15 @@
               <div class="event-detail-meta">
                 <div class="field-label">Tags</div>
                 <div id="detail-tags" class="event-detail-tags"></div>
+                <div class="event-detail-tag-add">
+                  <input
+                    id="detail-tag-input"
+                    type="text"
+                    placeholder="Add a tag"
+                    autocomplete="off"
+                  />
+                  <button type="button" id="btn-detail-add-tag">Add</button>
+                </div>
               </div>
             </div>
 
