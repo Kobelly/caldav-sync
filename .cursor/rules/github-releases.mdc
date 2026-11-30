@@ -35,6 +35,10 @@ Skip for WIP, refactors-only, or untested breakage.
 
 If only uploading an already-built artifact: `npm run publish:github -- --skip-build`.
 
+## Release notes
+
+`scripts/publish-github.mjs` writes **What's new** from commits since the previous `v*` tag, plus a short Downloads list. Keep CachyOS Package Installer guidance in the **README** (and this rule) — not in GitHub release bodies.
+
 ## README
 
 Keep the CachyOS “From GitHub…” instructions accurate whenever the release flow changes.
