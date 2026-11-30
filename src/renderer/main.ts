@@ -943,6 +943,8 @@ function openSettings(sectionId = 'settings-appearance'): void {
   settingsPage.removeAttribute('hidden')
   settingsPage.setAttribute('aria-hidden', 'false')
   calendarShell.setAttribute('aria-hidden', 'true')
+  renderSettingsTags()
+  renderTagMergeList()
   requestAnimationFrame(() => {
     const section = document.getElementById(sectionId) || document.getElementById('settings-appearance')
     if (section) {
@@ -1995,19 +1997,65 @@ function mergeLookupForSettings(): Map<string, TagMerge> | undefined {
   return map
 }
 
-function eventIsVisible(ev: CalendarEvent): boolean {
+/** Bumped whenever `events` is replaced or tags need rediscovery. */
+let eventsGeneration = 0
+
+type TagListCache = {
+  settings: CaldavSettings | null
+  eventsGeneration: number
+  remembered: string[]
+  ordered: string[]
+  orderedWithSuppressed: string[]
+  priority: Map<string, number>
+}
+
+let tagListCache: TagListCache | null = null
+
+function invalidateTagListCache(): void {
+  tagListCache = null
+}
+
+function noteEventsReplaced(): void {
+  eventsGeneration += 1
+  invalidateTagListCache()
+}
+
+type VisibilityContext = {
+  enabledCals: Set<string>
+  hiddenCals: Set<string>
+  hiddenTags: Set<string>
+  lookup: Map<string, TagMerge> | undefined
+  hasSettings: boolean
+}
+
+function visibilityContext(): VisibilityContext {
+  return {
+    enabledCals: enabledCalendarSet(),
+    hiddenCals: hiddenCalendarSet(),
+    hiddenTags: hiddenTagSet(),
+    lookup: mergeLookupForSettings(),
+    hasSettings: Boolean(settings)
+  }
+}
+
+function calendarShownInContext(url: string, ctx: VisibilityContext): boolean {
+  if (ctx.enabledCals.size > 0 && !ctx.enabledCals.has(url)) return false
+  return !ctx.hiddenCals.has(url)
+}
+
+function eventIsVisible(ev: CalendarEvent, ctx?: VisibilityContext): boolean {
   if (!matchesSearch(ev)) return false
-  if (ev.calendarUrl && !calendarIsShown(ev.calendarUrl)) return false
+  const vis = ctx || visibilityContext()
+  if (ev.calendarUrl && !calendarShownInContext(ev.calendarUrl, vis)) return false
   const cats = ev.categories || []
   if (cats.length === 0) return true
-  if (!settings) return true
-  const hidden = hiddenTagSet()
-  const lookup = mergeLookupForSettings()
+  const cfg = settings
+  if (!vis.hasSettings || !cfg) return true
   return cats.some((raw) => {
     const name = raw.trim()
     if (!name) return false
-    const disp = resolveTagDisplay(name, ev, settings!, lookup)
-    return !hidden.has(disp.key)
+    const disp = resolveTagDisplay(name, ev, cfg, vis.lookup)
+    return !vis.hiddenTags.has(disp.key)
   })
 }
 
@@ -2015,9 +2063,10 @@ function eventsForDay(day: Date, index?: Map<string, CalendarEvent[]>): Calendar
   if (index) return index.get(dayKey(day)) || []
   const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate())
   const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)
+  const ctx = visibilityContext()
 
   return events.filter((ev) => {
-    if (!eventIsVisible(ev)) return false
+    if (!eventIsVisible(ev, ctx)) return false
     const start = localDateFromIso(ev.start)
     let end = localDateFromIso(ev.end)
     if (ev.allDay && end.getTime() === start.getTime()) {
@@ -2041,9 +2090,10 @@ function buildDayEventIndex(days: Date[]): Map<string, CalendarEvent[]> {
   }
   const rangeStart = dayStarts[0].start
   const rangeEnd = dayStarts[dayStarts.length - 1].end
+  const ctx = visibilityContext()
 
   for (const ev of events) {
-    if (!eventIsVisible(ev)) continue
+    if (!eventIsVisible(ev, ctx)) continue
     const start = localDateFromIso(ev.start).getTime()
     let end = localDateFromIso(ev.end).getTime()
     if (ev.allDay && end === start) end += 24 * 60 * 60 * 1000
@@ -2094,11 +2144,9 @@ function tagDisplayLabel(key: string): string {
 }
 
 function tagPriorityIndex(tag: string): number {
-  const order = settings?.tagOrder || []
-  const merges = settings?.tagMerges || []
-  const canon = canonicalizeTagKey(tag, merges)
-  const idx = order.findIndex((t) => canonicalizeTagKey(t, merges) === canon)
-  return idx === -1 ? 10_000 : idx
+  const cache = ensureTagListCache()
+  const canon = canonicalizeTagKey(tag, settings?.tagMerges || [])
+  return cache.priority.get(canon) ?? 10_000
 }
 
 /** Visual tag keys for an event (merge:id or raw), highest priority first. */
@@ -2145,12 +2193,13 @@ function applyEventTagAccent(host: HTMLElement, ev: CalendarEvent): void {
 /** Display keys (merge:id or raw) present on currently loaded events. */
 function discoveredTagsFromEvents(): string[] {
   const names = new Set<string>()
+  const lookup = mergeLookupForSettings()
   for (const ev of events) {
     for (const tag of ev.categories || []) {
       const name = tag.trim()
       if (!name) continue
       if (settings) {
-        names.add(resolveTagDisplay(name, ev, settings).key)
+        names.add(resolveTagDisplay(name, ev, settings, lookup).key)
       } else {
         names.add(name)
       }
@@ -2159,14 +2208,27 @@ function discoveredTagsFromEvents(): string[] {
   return [...names]
 }
 
-/**
- * All tags we should remember in the UI: current events plus anything the user
- * already configured (colors / hide / suppress / order / merges). Range sync must not
- * make prefs look "reset" when a tag is only off-screen.
- * Raw names that belong to a merge collapse to `merge:id` so both members don't show.
- */
-function rememberedTags(): string[] {
+function buildTagPriorityMap(merges: TagMerge[]): Map<string, number> {
+  const order = settings?.tagOrder || []
+  const map = new Map<string, number>()
+  order.forEach((tag, idx) => {
+    const canon = canonicalizeTagKey(tag, merges)
+    if (!map.has(canon)) map.set(canon, idx)
+  })
+  return map
+}
+
+function ensureTagListCache(): TagListCache {
+  if (
+    tagListCache &&
+    tagListCache.settings === settings &&
+    tagListCache.eventsGeneration === eventsGeneration
+  ) {
+    return tagListCache
+  }
+
   const merges = settings?.tagMerges || []
+  const priority = buildTagPriorityMap(merges)
   const names = new Set<string>()
   const add = (tag: string) => {
     const name = tag.trim()
@@ -2179,10 +2241,47 @@ function rememberedTags(): string[] {
   for (const tag of Object.keys(settings?.tagColors || {})) add(tag)
   for (const tag of settings?.hiddenTags || []) add(tag)
   for (const tag of settings?.suppressedTags || []) add(tag)
-  return [...names].sort((a, b) => {
-    const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
+
+  const remembered = [...names].sort((a, b) => {
+    const diff = (priority.get(a) ?? 10_000) - (priority.get(b) ?? 10_000)
     return diff !== 0 ? diff : tagDisplayLabel(a).localeCompare(tagDisplayLabel(b))
   })
+
+  const suppressed = suppressedTagSet()
+  const knownVisible = remembered.filter((tag) => !suppressed.has(tag))
+  const buildOrdered = (known: string[]) => {
+    const knownSet = new Set(known)
+    const saved = settings?.tagOrder?.length ? settings.tagOrder : []
+    const ordered: string[] = []
+    for (const tag of saved) {
+      const canon = canonicalizeTagKey(tag, merges)
+      if (knownSet.has(canon) && !ordered.includes(canon)) ordered.push(canon)
+    }
+    for (const tag of known) {
+      if (!ordered.includes(tag)) ordered.push(tag)
+    }
+    return ordered
+  }
+
+  tagListCache = {
+    settings,
+    eventsGeneration,
+    remembered,
+    ordered: buildOrdered(knownVisible),
+    orderedWithSuppressed: buildOrdered(remembered),
+    priority
+  }
+  return tagListCache
+}
+
+/**
+ * All tags we should remember in the UI: current events plus anything the user
+ * already configured (colors / hide / suppress / order / merges). Range sync must not
+ * make prefs look "reset" when a tag is only off-screen.
+ * Raw names that belong to a merge collapse to `merge:id` so both members don't show.
+ */
+function rememberedTags(): string[] {
+  return ensureTagListCache().remembered
 }
 
 /** @deprecated name kept for call sites — now remembers prefs across views */
@@ -2191,20 +2290,8 @@ function discoveredTags(): string[] {
 }
 
 function orderedTagList(includeSuppressed: boolean): string[] {
-  const merges = settings?.tagMerges || []
-  const suppressed = suppressedTagSet()
-  const known = rememberedTags().filter((tag) => includeSuppressed || !suppressed.has(tag))
-  const knownSet = new Set(known)
-  const saved = settings?.tagOrder?.length ? settings.tagOrder : []
-  const ordered: string[] = []
-  for (const tag of saved) {
-    const canon = canonicalizeTagKey(tag, merges)
-    if (knownSet.has(canon) && !ordered.includes(canon)) ordered.push(canon)
-  }
-  for (const tag of known) {
-    if (!ordered.includes(tag)) ordered.push(tag)
-  }
-  return ordered
+  const cache = ensureTagListCache()
+  return includeSuppressed ? cache.orderedWithSuppressed : cache.ordered
 }
 
 function currentTagOrderList(): string[] {
@@ -2811,21 +2898,20 @@ function toggleEventTag(uid: string, uiKey: string): void {
   const keepOpen = contextMenuEventUid === uid
   const anchor = { ...contextMenuAnchor }
   ignoreScrollMenuClose = true
-  renderCalendar()
   if (keepOpen) {
     contextMenuEventUid = uid
     contextMenuAnchor = anchor
-    requestAnimationFrame(() => {
-      fillEventContextMenu(uid)
-      positionEventContextMenu(anchor.x, anchor.y)
-      ignoreScrollMenuClose = false
-    })
+    fillEventContextTags(uid, events[idx])
+    positionEventContextMenu(anchor.x, anchor.y)
+    ignoreScrollMenuClose = false
   } else {
     ignoreScrollMenuClose = false
   }
   if (detailEventUid === uid) {
     fillDetailTagsAndAlarms(events[idx])
   }
+  // Defer grid rebuild so the context menu stays responsive.
+  scheduleRenderCalendarViews()
   const scope = isRecurrenceInstance(uid) ? 'this' : 'all'
   void persistEvent(events[idx], events[idx].href ? 'update' : 'create', scope)
 }
@@ -3335,12 +3421,13 @@ async function addDetailTagFromInput(): Promise<void> {
       }
     }
   }
+  invalidateTagListCache()
 
   const scope = isRecurrenceInstance(detailEventUid) ? 'this' : 'all'
   void persistEvent(events[idx], events[idx].href ? 'update' : 'create', scope)
   fillDetailTagsAndAlarms(events[idx])
-  renderCalendar()
   renderSidebarTags()
+  scheduleRenderCalendarViews()
 }
 
 function clampDetailSize(w: number, h: number): { w: number; h: number } {
@@ -3622,6 +3709,7 @@ async function deleteEventByUid(uid: string): Promise<boolean> {
     removed = events.filter((e) => e.uid === uid)
     events = events.filter((e) => e.uid !== uid)
   }
+  noteEventsReplaced()
 
   renderCalendar()
 
@@ -4442,13 +4530,24 @@ function renderCalendarViews(): void {
 
 function renderCalendar(): void {
   renderSidebarTags()
-  renderSettingsTags()
+  if (appRoot.classList.contains('settings-open')) renderSettingsTags()
   renderCalendarViews()
 }
 
 /** Week/day/month navigation — skip rebuilding tag sidebars (was a big cost every flip). */
 function renderCalendarNavigation(): void {
   renderCalendarViews()
+}
+
+let renderViewsRaf = 0
+
+/** Coalesce bursty view rebuilds onto the next frame. */
+function scheduleRenderCalendarViews(): void {
+  if (renderViewsRaf) return
+  renderViewsRaf = requestAnimationFrame(() => {
+    renderViewsRaf = 0
+    renderCalendarViews()
+  })
 }
 
 function visibleQueryRange(): { start: Date; end: Date } {
@@ -4497,6 +4596,7 @@ async function hydrateEventsFromStore(opts: { pruneTags?: boolean } = {}): Promi
   const { start, end } = paddedQueryRange()
   const result = await api().getCalendarEvents(start.toISOString(), end.toISOString())
   events = mergeRemoteWithDirty(result.events)
+  noteEventsReplaced()
   hydratedRangeMs = { start: start.getTime(), end: end.getTime() }
   calendarLoaded = true
   if (result.lastSyncAt && result.lastSyncAt > 0) lastSyncedAt = result.lastSyncAt
@@ -4548,6 +4648,7 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
     } catch (err) {
       if (!calendarLoaded && dirtyUids.size === 0) {
         events = []
+        noteEventsReplaced()
         invalidateHydratedRange()
         renderCalendar()
       }
