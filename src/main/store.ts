@@ -240,6 +240,7 @@ const defaults: CaldavSettings = {
   tagOrder: [],
   tagMerges: [],
   enabledCalendarUrls: [],
+  hiddenCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
   workDays: [...DEFAULT_WORK_DAYS],
@@ -468,6 +469,7 @@ function hydrateSettings(saved: Partial<CaldavSettings> | undefined): CaldavSett
     suppressedTags: Array.isArray(saved?.suppressedTags) ? saved.suppressedTags : [],
     tagOrder: normalizeTagOrder(saved?.tagOrder),
     tagMerges: normalizeTagMerges(saved?.tagMerges),
+    hiddenCalendarUrls: normalizeEnabledCalendars(saved?.hiddenCalendarUrls),
     workDayStart,
     workDayEnd,
     workDays: normalizeWorkDays(saved?.workDays),
@@ -626,6 +628,9 @@ export function saveSettings(partial: Partial<CaldavSettings>): CaldavSettings {
   }
   if (partial.enabledCalendarUrls !== undefined) {
     nextPartial.enabledCalendarUrls = normalizeEnabledCalendars(partial.enabledCalendarUrls)
+  }
+  if (partial.hiddenCalendarUrls !== undefined) {
+    nextPartial.hiddenCalendarUrls = normalizeEnabledCalendars(partial.hiddenCalendarUrls)
   }
   if (partial.workDayStart !== undefined) {
     nextPartial.workDayStart = normalizeWorkMinutes(

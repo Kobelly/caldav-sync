@@ -175,6 +175,7 @@ const defaultSettings = (): CaldavSettings => ({
   tagOrder: [],
   tagMerges: [],
   enabledCalendarUrls: [],
+  hiddenCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
   workDays: [...DEFAULT_WORK_DAYS],
@@ -251,6 +252,7 @@ function mergeSettings(raw: Partial<CaldavSettings> | null | undefined): CaldavS
     suppressedTags: Array.isArray(raw?.suppressedTags) ? raw.suppressedTags : [],
     tagOrder: normalizeTagOrder(raw?.tagOrder),
     enabledCalendarUrls,
+    hiddenCalendarUrls: normalizeEnabledCalendars(raw?.hiddenCalendarUrls),
     workDayStart,
     workDayEnd,
     workDays: normalizeWorkDays(raw?.workDays),
@@ -1176,6 +1178,16 @@ function enabledCalendarSet(): Set<string> {
   return new Set(allEnabledUrls())
 }
 
+function hiddenCalendarSet(): Set<string> {
+  return new Set(settings?.hiddenCalendarUrls || [])
+}
+
+function calendarIsShown(url: string): boolean {
+  const enabled = enabledCalendarSet()
+  if (enabled.size > 0 && !enabled.has(url)) return false
+  return !hiddenCalendarSet().has(url)
+}
+
 function defaultCalendarUrl(): string {
   return settings?.defaultCalendarUrl || settings?.calendarUrl || ''
 }
@@ -1238,7 +1250,6 @@ function renderSidebarCalendars(): void {
 
   if (groups.length === 0) return
 
-  const enabled = enabledCalendarSet()
   const activeUrl = defaultCalendarUrl()
   const showGroupLabels = groups.length > 1 || (settings?.accounts || []).length > 1
   let colorIdx = 0
@@ -1256,7 +1267,7 @@ function renderSidebarCalendars(): void {
     for (const cal of group.calendars) {
       const row = document.createElement('div')
       row.className = 'cal-item'
-      const isOn = enabled.has(cal.url)
+      const isOn = calendarIsShown(cal.url)
       if (cal.url === activeUrl) row.classList.add('active')
       if (!isOn) row.classList.add('dimmed')
 
@@ -1293,32 +1304,34 @@ async function toggleCalendarVisibility(cal: CalendarInfo, visible: boolean): Pr
       ? (settings?.accounts || []).find((a) => a.id === cal.accountId)
       : null) || accountForUrl(cal.url)
 
-  if (account) {
-    const enabled = new Set(account.enabledCalendarUrls)
-    if (visible) enabled.add(cal.url)
-    else enabled.delete(cal.url)
+  // Sidebar checkbox is a view filter only. Keep the calendar synced/local;
+  // just omit it from the grid when unchecked.
+  const hidden = new Set(settings?.hiddenCalendarUrls || [])
+  if (visible) hidden.delete(cal.url)
+  else hidden.add(cal.url)
+
+  let firstEnable = false
+  if (visible && account && !account.enabledCalendarUrls.includes(cal.url)) {
+    firstEnable = true
     settings = await api().saveAccount({
       ...account,
-      enabledCalendarUrls: [...enabled]
+      enabledCalendarUrls: [...account.enabledCalendarUrls, cal.url]
     })
-  } else {
-    const current = new Set(enabledCalendarSet())
-    if (visible) current.add(cal.url)
-    else current.delete(cal.url)
-    const patch: Partial<CaldavSettings> = { enabledCalendarUrls: [...current] }
-    if (visible && !defaultCalendarUrl()) {
-      patch.defaultCalendarUrl = cal.url
-      patch.calendarUrl = cal.url
-      patch.calendarDisplayName = cal.displayName
-    }
-    settings = await api().saveSettings(patch)
   }
 
+  settings = await api().saveSettings({ hiddenCalendarUrls: [...hidden] })
   populateDefaultCalendarSelect()
   renderSidebarCalendars()
-  calendarLoaded = false
-  lastSyncedAt = 0
-  await loadEvents(true)
+
+  if (firstEnable) {
+    // Newly opted into sync — fetch once. Showing/hiding never force-syncs.
+    calendarLoaded = false
+    lastSyncedAt = 0
+    await loadEvents(false)
+    return
+  }
+
+  renderCalendar()
 }
 
 async function selectCalendar(cal: CalendarInfo): Promise<void> {
@@ -1327,23 +1340,35 @@ async function selectCalendar(cal: CalendarInfo): Promise<void> {
       ? (settings?.accounts || []).find((a) => a.id === cal.accountId)
       : null) || accountForUrl(cal.url)
 
+  let firstEnable = false
   if (account && !account.enabledCalendarUrls.includes(cal.url)) {
+    firstEnable = true
     settings = await api().saveAccount({
       ...account,
       enabledCalendarUrls: [...account.enabledCalendarUrls, cal.url]
     })
   }
 
+  // Selecting a write target should not hide-filter it.
+  const hidden = (settings?.hiddenCalendarUrls || []).filter((u) => u !== cal.url)
+
   settings = await api().saveSettings({
     defaultCalendarUrl: cal.url,
     calendarUrl: cal.url,
-    calendarDisplayName: cal.displayName
+    calendarDisplayName: cal.displayName,
+    hiddenCalendarUrls: hidden
   })
   populateDefaultCalendarSelect()
   renderSidebarCalendars()
-  calendarLoaded = false
-  lastSyncedAt = 0
-  await loadEvents(true)
+
+  if (firstEnable) {
+    calendarLoaded = false
+    lastSyncedAt = 0
+    await loadEvents(false)
+    return
+  }
+
+  renderCalendar()
 }
 
 function renderAccountCalendarList(calendars: CalendarInfo[]): void {
@@ -1874,10 +1899,7 @@ function matchesSearch(ev: CalendarEvent): boolean {
 
 function eventIsVisible(ev: CalendarEvent): boolean {
   if (!matchesSearch(ev)) return false
-  const enabled = enabledCalendarSet()
-  if (ev.calendarUrl && enabled.size > 0) {
-    if (!enabled.has(ev.calendarUrl)) return false
-  }
+  if (ev.calendarUrl && !calendarIsShown(ev.calendarUrl)) return false
   const cats = ev.categories || []
   if (cats.length === 0) return true
   if (!settings) return true

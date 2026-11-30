@@ -89,9 +89,14 @@ export interface CaldavSettings {
   tagMerges: TagMerge[]
   /**
    * @deprecated Derived from accounts[].enabledCalendarUrls
-   * Calendars shown in the grid (multi-select)
+   * Calendars synced from the server (multi-select)
    */
   enabledCalendarUrls: string[]
+  /**
+   * Sidebar visibility filter only. Hidden calendars stay synced / in the local
+   * store — they are just omitted from the grid.
+   */
+  hiddenCalendarUrls: string[]
   /** Inclusive start, minutes from midnight (0–1410), 30-min steps */
   workDayStart: number
   /** Exclusive end, minutes from midnight (30–1440), 30-min steps */
