@@ -51,16 +51,17 @@ export function canonicalizeTagKey(key: string, merges: TagMerge[]): string {
 function findMergeForEventTag(
   rawTag: string,
   accountId: string | null,
-  merges: TagMerge[]
+  merges: TagMerge[],
+  lookup?: Map<string, TagMerge>
 ): TagMerge | null {
   if (!accountId) {
     // No account on the event — still collapse if the raw name is a known member.
     return mergeForRawTag(rawTag, merges)
   }
-  const lookup = buildMergeLookup(merges)
+  const map = lookup || buildMergeLookup(merges)
   return (
-    lookup.get(mergeKey(accountId, rawTag)) ||
-    lookup.get(mergeKey(accountId, rawTag.toLowerCase())) ||
+    map.get(mergeKey(accountId, rawTag)) ||
+    map.get(mergeKey(accountId, rawTag.toLowerCase())) ||
     // Same merge, casing drifted on this account vs the saved member string.
     merges.find(
       (merge) =>
@@ -75,11 +76,12 @@ function findMergeForEventTag(
 export function resolveTagDisplay(
   rawTag: string,
   event: CalendarEvent,
-  settings: CaldavSettings
+  settings: CaldavSettings,
+  lookup?: Map<string, TagMerge>
 ): { key: string; label: string; color: string; mergeId?: string; rawTag: string } {
   const accountId = accountIdForCalendarUrl(event.calendarUrl, settings.accounts || [])
   const merges = settings.tagMerges || []
-  const merge = findMergeForEventTag(rawTag, accountId, merges)
+  const merge = findMergeForEventTag(rawTag, accountId, merges, lookup)
   if (merge) {
     return {
       key: `merge:${merge.id}`,

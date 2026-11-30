@@ -49,11 +49,13 @@ import {
 const WRITE_TIMEOUT_MS = 20_000
 /** Large shared mailboxes can take a while; still fail instead of spinning forever. */
 const SYNC_FETCH_TIMEOUT_MS = 120_000
+/** Soft sync freshness when the server has no usable ctag (common with DavMail). */
+const LOCAL_SYNC_FRESH_MS = 5 * 60 * 1000
 /**
- * Soft sync freshness when the server has no usable ctag (common with DavMail),
- * and debounce window when DavMail ctags flap after a successful sync.
+ * Minimum gap between windowed fetches for one calendar. Stops DavMail ctag flaps
+ * from stacking multi-minute pulls, without hiding real updates for 15 minutes.
  */
-const LOCAL_SYNC_FRESH_MS = 15 * 60 * 1000
+const MIN_CALENDAR_SYNC_GAP_MS = 45_000
 
 function withTimeout<T>(promise: Promise<T>, label: string, ms = WRITE_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -208,7 +210,7 @@ function defaultSyncWindow(now = new Date()): { start: Date; end: Date } {
   return { start, end }
 }
 
-/** Visible range ± 2 months for incremental windowed fetches. */
+/** Wide window for first fill / force refresh. */
 export function viewportSyncWindow(
   rangeStart?: string | Date,
   rangeEnd?: string | Date,
@@ -217,9 +219,26 @@ export function viewportSyncWindow(
   const baseStart = rangeStart ? new Date(rangeStart) : now
   const baseEnd = rangeEnd ? new Date(rangeEnd) : now
   const start = new Date(
-    Date.UTC(baseStart.getUTCFullYear(), baseStart.getUTCMonth() - 2, 1)
+    Date.UTC(baseStart.getUTCFullYear(), baseStart.getUTCMonth() - 1, 1)
   )
-  const end = new Date(Date.UTC(baseEnd.getUTCFullYear(), baseEnd.getUTCMonth() + 3, 1))
+  const end = new Date(Date.UTC(baseEnd.getUTCFullYear(), baseEnd.getUTCMonth() + 2, 1))
+  return { start, end }
+}
+
+/** Tight window for routine ctag-driven sync (visible range ± 7 days). */
+export function incrementalSyncWindow(
+  rangeStart?: string | Date,
+  rangeEnd?: string | Date,
+  now = new Date()
+): { start: Date; end: Date } {
+  const baseStart = rangeStart ? new Date(rangeStart) : now
+  const baseEnd = rangeEnd ? new Date(rangeEnd) : now
+  const start = new Date(baseStart)
+  start.setDate(start.getDate() - 7)
+  start.setHours(0, 0, 0, 0)
+  const end = new Date(baseEnd)
+  end.setDate(end.getDate() + 8)
+  end.setHours(0, 0, 0, 0)
   return { start, end }
 }
 
@@ -947,17 +966,16 @@ function calendarNeedsSync(
   if (!meta?.lastSyncAt || meta.lastSyncAt <= 0) return true
 
   const age = Date.now() - meta.lastSyncAt
-  // DavMail ctags often flap (dual timestamps) during/after large syncs. Debounce
-  // so one busy mailbox cannot re-trigger a multi-minute fetch on every focus.
-  if (age < LOCAL_SYNC_FRESH_MS) return false
+  // Brief anti-thrash only — long gaps hid new events from other clients.
+  if (age < MIN_CALENDAR_SYNC_GAP_MS) return false
 
-  // When both sides expose ctag, trust it after the fresh window.
+  // Prefer ctag when both sides expose it.
   if (meta.ctag && remote.ctag) {
     return `${meta.ctag}` !== `${remote.ctag}`
   }
 
-  // No reliable ctag: already past the fresh window → sync.
-  return true
+  // No reliable ctag (some DavMail paths): time-throttle.
+  return age >= LOCAL_SYNC_FRESH_MS
 }
 
 async function syncCalendarWindowed(
@@ -971,8 +989,11 @@ async function syncCalendarWindowed(
   if (!calendarNeedsSync(calendarUrl, remote, force)) return false
 
   const emptyStore = listStoredObjects([calendarUrl]).length === 0
-  // Prefer the visible viewport even on first sync — wide windows are slow on DavMail.
-  const window = viewportSyncWindow(rangeStart, rangeEnd)
+  // First fill / force: wider window. Routine ctag sync: tight visible ±7d (fast).
+  const window =
+    emptyStore || force
+      ? viewportSyncWindow(rangeStart, rangeEnd)
+      : incrementalSyncWindow(rangeStart, rangeEnd)
   const objects = await fetchRawObjectsInRange(client, calendarUrl, window.start, window.end)
 
   let changed = emptyStore
@@ -995,6 +1016,8 @@ async function syncCalendarWindowed(
     coveredStart: window.start.toISOString(),
     coveredEnd: window.end.toISOString()
   })
+  // Persist per calendar so a slow second mailbox cannot lose the first's progress.
+  if (changed || emptyStore) persistObjectStoreNow()
   return changed
 }
 
@@ -1037,9 +1060,20 @@ export async function syncCalendarEvents(
 
   let updated = false
   let lastError: unknown = null
+  const hidden = new Set(settings.hiddenCalendarUrls || [])
+  const force = Boolean(options.forceRefresh)
+
+  // Visible calendars first so the UI updates before a huge hidden mailbox runs.
+  const rankedUrls = (accountUrls: string[]) => {
+    const shown = accountUrls.filter((u) => !hidden.has(u))
+    const hid = accountUrls.filter((u) => hidden.has(u))
+    return force ? [...shown, ...hid] : [...shown, ...hid]
+  }
 
   for (const account of accounts) {
-    const accountUrls = account.enabledCalendarUrls.filter((u) => urls.includes(u))
+    const accountUrls = rankedUrls(
+      account.enabledCalendarUrls.filter((u) => urls.includes(u))
+    )
     if (accountUrls.length === 0) continue
     if (!account.serverUrl || !account.username || !account.password) continue
 
@@ -1049,13 +1083,21 @@ export async function syncCalendarEvents(
       const byUrl = new Map(calendars.map((c) => [c.url, c]))
 
       for (const url of accountUrls) {
+        // Hidden calendars: skip routine pulls (still sync on force refresh).
+        if (!force && hidden.has(url)) {
+          const meta = getCalendarSyncMeta(url)
+          if (meta?.lastSyncAt && Date.now() - meta.lastSyncAt < LOCAL_SYNC_FRESH_MS * 3) {
+            continue
+          }
+        }
+
         const remote = byUrl.get(url) || {
           url,
           ctag: undefined,
           syncToken: undefined,
           reports: []
         }
-        if (!calendarNeedsSync(url, remote, Boolean(options.forceRefresh))) continue
+        if (!calendarNeedsSync(url, remote, force)) continue
 
         try {
           const viaToken = await syncCalendarByToken(
@@ -1070,6 +1112,7 @@ export async function syncCalendarEvents(
           )
           if (viaToken === 'updated') {
             updated = true
+            persistObjectStoreNow()
             continue
           }
           if (viaToken === 'unchanged') continue
@@ -1080,7 +1123,7 @@ export async function syncCalendarEvents(
             { ctag: remote.ctag, syncToken: remote.syncToken },
             options.rangeStart,
             options.rangeEnd,
-            Boolean(options.forceRefresh)
+            force
           )
           if (changed) updated = true
         } catch (err) {
@@ -1096,7 +1139,6 @@ export async function syncCalendarEvents(
   }
 
   if (updated) {
-    persistObjectStoreNow()
     clearEventCache()
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "caldav-sync",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "description": "Electron CalDAV calendar client with sync, tags, and recurrence",
   "main": "./out/main/index.js",
   "author": "Kobe Amerijckx",

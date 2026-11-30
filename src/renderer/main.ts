@@ -24,6 +24,7 @@ import {
 } from '../shared/types'
 import {
   accountIdForCalendarUrl,
+  buildMergeLookup,
   rawTagForEventToggle,
   canonicalizeTagKey,
   resolveTagDisplay
@@ -2002,6 +2003,17 @@ function matchesSearch(ev: CalendarEvent): boolean {
   return hay.includes(q)
 }
 
+let mergeLookupCache: { merges: TagMerge[]; map: Map<string, TagMerge> } | null = null
+
+function mergeLookupForSettings(): Map<string, TagMerge> | undefined {
+  const merges = settings?.tagMerges
+  if (!merges?.length) return undefined
+  if (mergeLookupCache?.merges === merges) return mergeLookupCache.map
+  const map = buildMergeLookup(merges)
+  mergeLookupCache = { merges, map }
+  return map
+}
+
 function eventIsVisible(ev: CalendarEvent): boolean {
   if (!matchesSearch(ev)) return false
   if (ev.calendarUrl && !calendarIsShown(ev.calendarUrl)) return false
@@ -2009,15 +2021,17 @@ function eventIsVisible(ev: CalendarEvent): boolean {
   if (cats.length === 0) return true
   if (!settings) return true
   const hidden = hiddenTagSet()
+  const lookup = mergeLookupForSettings()
   return cats.some((raw) => {
     const name = raw.trim()
     if (!name) return false
-    const disp = resolveTagDisplay(name, ev, settings!)
+    const disp = resolveTagDisplay(name, ev, settings!, lookup)
     return !hidden.has(disp.key)
   })
 }
 
-function eventsForDay(day: Date): CalendarEvent[] {
+function eventsForDay(day: Date, index?: Map<string, CalendarEvent[]>): CalendarEvent[] {
+  if (index) return index.get(dayKey(day)) || []
   const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate())
   const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)
 
@@ -2030,6 +2044,36 @@ function eventsForDay(day: Date): CalendarEvent[] {
     }
     return start < dayEnd && end > dayStart
   })
+}
+
+/** One pass over `events` for the visible days — week flips were O(days × all events). */
+function buildDayEventIndex(days: Date[]): Map<string, CalendarEvent[]> {
+  const index = new Map<string, CalendarEvent[]>()
+  if (days.length === 0) return index
+  const dayStarts: { key: string; start: number; end: number }[] = []
+  for (const day of days) {
+    const start = new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime()
+    const end = start + 24 * 60 * 60 * 1000
+    const key = dayKey(day)
+    dayStarts.push({ key, start, end })
+    index.set(key, [])
+  }
+  const rangeStart = dayStarts[0].start
+  const rangeEnd = dayStarts[dayStarts.length - 1].end
+
+  for (const ev of events) {
+    if (!eventIsVisible(ev)) continue
+    const start = localDateFromIso(ev.start).getTime()
+    let end = localDateFromIso(ev.end).getTime()
+    if (ev.allDay && end === start) end += 24 * 60 * 60 * 1000
+    if (end <= rangeStart || start >= rangeEnd) continue
+    for (const day of dayStarts) {
+      if (start < day.end && end > day.start) {
+        index.get(day.key)!.push(ev)
+      }
+    }
+  }
+  return index
 }
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -2083,11 +2127,12 @@ function orderedTagsForEvent(ev: CalendarEvent): string[] {
   }
   const hidden = hiddenTagSet()
   const suppressed = suppressedTagSet()
+  const lookup = mergeLookupForSettings()
   const keys = new Set<string>()
   for (const raw of ev.categories || []) {
     const name = raw.trim()
     if (!name) continue
-    const disp = resolveTagDisplay(name, ev, settings)
+    const disp = resolveTagDisplay(name, ev, settings, lookup)
     if (hidden.has(disp.key) || suppressed.has(disp.key)) continue
     keys.add(disp.key)
   }
@@ -2977,6 +3022,9 @@ function showAppPrompt(opts: {
   actions: AppPromptAction[]
 }): Promise<string | null> {
   if (appPromptResolver) closeAppPrompt(null)
+  // Popovers sit under prompts in z-index, but can still steal clicks if left open.
+  closeTagColorPicker()
+  closeEventContextMenu()
 
   appPromptTitle.textContent = opts.title
   appPromptMsg.textContent = opts.message
@@ -3208,6 +3256,7 @@ function openEventDetail(uid: string): void {
   const ev = events.find((e) => e.uid === uid)
   if (!ev) return
   closeEventContextMenu()
+  closeTagColorPicker()
   detailEventUid = uid
   detailIsNew = false
 
@@ -3250,6 +3299,7 @@ function openEventDetail(uid: string): void {
 
 function openCreateEventDetail(start: Date, end: Date): void {
   closeEventContextMenu()
+  closeTagColorPicker()
   const uid = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const ev: CalendarEvent = {
     uid,
@@ -3908,6 +3958,7 @@ function syncTimeViewScrollbarGutter(): void {
 
 function renderRangeView(): void {
   const days = daysForCurrentView()
+  const byDay = buildDayEventIndex(days)
   const todayKey = dayKey(new Date())
   const cols = days.length
   const dayNameFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
@@ -3955,7 +4006,7 @@ function renderRangeView(): void {
 
     const allDayCol = document.createElement('div')
     allDayCol.className = 'time-view-allday-col'
-    for (const ev of eventsForDay(day).filter((e) => e.allDay)) {
+    for (const ev of eventsForDay(day, byDay).filter((e) => e.allDay)) {
       allDayCol.appendChild(makeEventChip(ev))
     }
     allDayCols.appendChild(allDayCol)
@@ -4039,7 +4090,7 @@ function renderRangeView(): void {
       openCreateEventDetail(dateAtDayMinutes(day, startMin), dateAtDayMinutes(day, endMin))
     })
 
-    const laidOut = layoutTimedEvents(day, eventsForDay(day))
+    const laidOut = layoutTimedEvents(day, eventsForDay(day, byDay))
     for (const item of laidOut) {
       const block = document.createElement('div')
       block.className = 'time-view-event tag-colored'
@@ -4131,8 +4182,10 @@ function renderRangeView(): void {
 function renderMonthGrid(): void {
   monthGrid.innerHTML = ''
   const todayKey = dayKey(new Date())
+  const gridDays = buildGridDays(viewYear, viewMonth)
+  const byDay = buildDayEventIndex(gridDays)
 
-  for (const day of buildGridDays(viewYear, viewMonth)) {
+  for (const day of gridDays) {
     const cell = document.createElement('div')
     cell.className = 'day-cell'
     if (day.getMonth() !== viewMonth) cell.classList.add('outside')
@@ -4146,7 +4199,7 @@ function renderMonthGrid(): void {
 
     const list = document.createElement('div')
     list.className = 'event-list'
-    const dayEvents = eventsForDay(day)
+    const dayEvents = eventsForDay(day, byDay)
     const visible = dayEvents.slice(0, MAX_VISIBLE_EVENTS)
     for (const ev of visible) list.appendChild(makeEventChip(ev))
     if (dayEvents.length > MAX_VISIBLE_EVENTS) {
@@ -4177,6 +4230,11 @@ function renderCalendarViews(): void {
 function renderCalendar(): void {
   renderSidebarTags()
   renderSettingsTags()
+  renderCalendarViews()
+}
+
+/** Week/day/month navigation — skip rebuilding tag sidebars (was a big cost every flip). */
+function renderCalendarNavigation(): void {
   renderCalendarViews()
 }
 
@@ -4250,8 +4308,13 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
   }
 
   const { start, end } = visibleQueryRange()
-  calendarSyncing = true
-  updateSyncIndicator()
+  // Quiet routine syncs: spinner made week nav / edits feel stuck whenever a
+  // large mailbox was refreshing in the background.
+  const showSpinner = forceRefresh || !calendarLoaded
+  if (showSpinner) {
+    calendarSyncing = true
+    updateSyncIndicator()
+  }
   setError(null)
 
   syncInFlight = (async () => {
@@ -4277,7 +4340,7 @@ async function syncInBackground(forceRefresh = false): Promise<void> {
       }
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      calendarSyncing = false
+      if (showSpinner) calendarSyncing = false
       syncInFlight = null
       updateSyncIndicator()
     }
@@ -4313,7 +4376,7 @@ async function loadEvents(forceRefresh = false): Promise<void> {
  * object store when the visible range falls outside the padded cache.
  */
 function ensureCalendarReady(): void {
-  renderCalendar()
+  renderCalendarNavigation()
   if (visibleCoveredByHydrated()) return
 
   const seq = ++navHydrateSeq
@@ -4466,16 +4529,28 @@ function bindUi(): void {
   })
   btnDeleteDetail.addEventListener('click', () => void deleteDetailEvent())
   btnCloseDetail.addEventListener('click', () => closeEventDetail())
+  // Only dismiss when the gesture started on the backdrop — selecting text and
+  // releasing outside the card used to fire click on the overlay and close it.
+  let eventDetailBackdropPointer = false
+  eventDetail.addEventListener('pointerdown', (e) => {
+    eventDetailBackdropPointer = e.target === eventDetail
+  })
   eventDetail.addEventListener('click', (e) => {
-    if (e.target === eventDetail) closeEventDetail()
+    if (e.target === eventDetail && eventDetailBackdropPointer) closeEventDetail()
+    eventDetailBackdropPointer = false
   })
   eventDetailForm.addEventListener('submit', (e) => void applyEventDetail(e))
   document.getElementById('detail-allday')?.addEventListener('change', (e) => {
     syncDetailTimeInputs((e.target as HTMLInputElement).checked)
   })
   btnAppPromptClose.addEventListener('click', () => closeAppPrompt(null))
+  let appPromptBackdropPointer = false
+  appPrompt.addEventListener('pointerdown', (e) => {
+    appPromptBackdropPointer = e.target === appPrompt
+  })
   appPrompt.addEventListener('click', (e) => {
-    if (e.target === appPrompt) closeAppPrompt(null)
+    if (e.target === appPrompt && appPromptBackdropPointer) closeAppPrompt(null)
+    appPromptBackdropPointer = false
   })
   searchInput.addEventListener('input', () => {
     searchQuery = searchInput.value
