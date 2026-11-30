@@ -47,6 +47,13 @@ import {
 
 /** DavMail often stalls on REPORT/DELETE; fail the write instead of hanging the queue. */
 const WRITE_TIMEOUT_MS = 20_000
+/** Large shared mailboxes can take a while; still fail instead of spinning forever. */
+const SYNC_FETCH_TIMEOUT_MS = 120_000
+/**
+ * Soft sync freshness when the server has no usable ctag (common with DavMail),
+ * and debounce window when DavMail ctags flap after a successful sync.
+ */
+const LOCAL_SYNC_FRESH_MS = 15 * 60 * 1000
 
 function withTimeout<T>(promise: Promise<T>, label: string, ms = WRITE_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -797,7 +804,8 @@ function isCollectionQuery404(err: unknown): boolean {
 
 /**
  * Fetch unexpanded calendar objects. DavMail often 404s calendar-query with a
- * time-range filter, so we fall back to an unfiltered collection fetch.
+ * time-range filter; only then fall back to an unfiltered fetch — and never for
+ * calendars that already look huge locally (would pull tens of thousands of items).
  */
 async function fetchRawObjectsInRange(
   client: Awaited<ReturnType<typeof createClient>>,
@@ -807,26 +815,43 @@ async function fetchRawObjectsInRange(
 ): Promise<StoredCalendarObject[]> {
   const calendar = { url: calendarUrl }
   try {
-    const objects = await client.fetchCalendarObjects({
-      calendar,
-      timeRange: {
-        start: start.toISOString(),
-        end: end.toISOString()
-      },
-      expand: false,
-      urlFilter: isCalendarObjectUrl
-    })
+    const objects = await withTimeout(
+      client.fetchCalendarObjects({
+        calendar,
+        timeRange: {
+          start: start.toISOString(),
+          end: end.toISOString()
+        },
+        expand: false,
+        urlFilter: isCalendarObjectUrl
+      }),
+      `Calendar fetch (${calendarUrl})`,
+      SYNC_FETCH_TIMEOUT_MS
+    )
     return toStoredObjects(calendarUrl, objects)
   } catch (err) {
     if (!isCollectionQuery404(err)) throw err
   }
 
-  // DavMail / some gateways: unfiltered fetch (still no server-side expand).
-  const objects = await client.fetchCalendarObjects({
-    calendar,
-    expand: false,
-    urlFilter: isCalendarObjectUrl
-  })
+  // Unfiltered collection fetch is only safe for small calendars. Shared Exchange
+  // mailboxes can have 20k+ objects and will hang the sync spinner for minutes.
+  const existing = listStoredObjects([calendarUrl]).length
+  if (existing > 200) {
+    throw new Error(
+      `Time-range query failed for ${calendarUrl}, and unfiltered fetch was skipped ` +
+        `(${existing} local objects). Try a manual refresh later.`
+    )
+  }
+
+  const objects = await withTimeout(
+    client.fetchCalendarObjects({
+      calendar,
+      expand: false,
+      urlFilter: isCalendarObjectUrl
+    }),
+    `Calendar full fetch (${calendarUrl})`,
+    SYNC_FETCH_TIMEOUT_MS
+  )
   return toStoredObjects(calendarUrl, objects)
 }
 
@@ -910,9 +935,6 @@ async function syncCalendarByToken(
   }
 }
 
-/** Soft sync freshness when the server has no usable ctag (common with DavMail). */
-const LOCAL_SYNC_FRESH_MS = 15 * 60 * 1000
-
 function calendarNeedsSync(
   calendarUrl: string,
   remote: { ctag?: string },
@@ -924,13 +946,18 @@ function calendarNeedsSync(
   const meta = getCalendarSyncMeta(calendarUrl)
   if (!meta?.lastSyncAt || meta.lastSyncAt <= 0) return true
 
-  // When both sides expose ctag, trust it.
+  const age = Date.now() - meta.lastSyncAt
+  // DavMail ctags often flap (dual timestamps) during/after large syncs. Debounce
+  // so one busy mailbox cannot re-trigger a multi-minute fetch on every focus.
+  if (age < LOCAL_SYNC_FRESH_MS) return false
+
+  // When both sides expose ctag, trust it after the fresh window.
   if (meta.ctag && remote.ctag) {
     return `${meta.ctag}` !== `${remote.ctag}`
   }
 
-  // No reliable ctag (DavMail): time-throttle instead of re-fetching every focus/tick.
-  return Date.now() - meta.lastSyncAt >= LOCAL_SYNC_FRESH_MS
+  // No reliable ctag: already past the fresh window → sync.
+  return true
 }
 
 async function syncCalendarWindowed(
@@ -1008,13 +1035,15 @@ export async function syncCalendarEvents(
           } satisfies CaldavAccount
         ]
 
-  try {
-    let updated = false
-    for (const account of accounts) {
-      const accountUrls = account.enabledCalendarUrls.filter((u) => urls.includes(u))
-      if (accountUrls.length === 0) continue
-      if (!account.serverUrl || !account.username || !account.password) continue
+  let updated = false
+  let lastError: unknown = null
 
+  for (const account of accounts) {
+    const accountUrls = account.enabledCalendarUrls.filter((u) => urls.includes(u))
+    if (accountUrls.length === 0) continue
+    if (!account.serverUrl || !account.username || !account.password) continue
+
+    try {
       const client = await createClient(account)
       const calendars = await client.fetchCalendars()
       const byUrl = new Map(calendars.map((c) => [c.url, c]))
@@ -1028,54 +1057,57 @@ export async function syncCalendarEvents(
         }
         if (!calendarNeedsSync(url, remote, Boolean(options.forceRefresh))) continue
 
-        const viaToken = await syncCalendarByToken(
-          client,
-          url,
-          {
-            ctag: remote.ctag,
-            syncToken: remote.syncToken,
-            reports: remote.reports
-          },
-          account.serverUrl
-        )
-        if (viaToken === 'updated') {
-          updated = true
-          continue
+        try {
+          const viaToken = await syncCalendarByToken(
+            client,
+            url,
+            {
+              ctag: remote.ctag,
+              syncToken: remote.syncToken,
+              reports: remote.reports
+            },
+            account.serverUrl
+          )
+          if (viaToken === 'updated') {
+            updated = true
+            continue
+          }
+          if (viaToken === 'unchanged') continue
+
+          const changed = await syncCalendarWindowed(
+            client,
+            url,
+            { ctag: remote.ctag, syncToken: remote.syncToken },
+            options.rangeStart,
+            options.rangeEnd,
+            Boolean(options.forceRefresh)
+          )
+          if (changed) updated = true
+        } catch (err) {
+          // One calendar must not block the rest (large shared mailboxes).
+          lastError = err
+          console.warn('[caldav] sync failed for', url, err)
         }
-        if (viaToken === 'unchanged') continue
-
-        const changed = await syncCalendarWindowed(
-          client,
-          url,
-          { ctag: remote.ctag, syncToken: remote.syncToken },
-          options.rangeStart,
-          options.rangeEnd,
-          Boolean(options.forceRefresh)
-        )
-        if (changed) updated = true
       }
+    } catch (err) {
+      lastError = err
+      console.warn('[caldav] sync failed for account', account.label || account.id, err)
     }
+  }
 
-    if (updated) {
-      persistObjectStoreNow()
-      clearEventCache()
-    }
+  if (updated) {
+    persistObjectStoreNow()
+    clearEventCache()
+  }
 
-    return {
-      updated,
-      fetchedAt,
-      objectCount: listStoredObjects(urls).length
-    }
-  } catch (err) {
-    // Soft failure when we already have local data
-    if (objectStoreHasData() || getCachedCalendar(fingerprint)) {
-      return {
-        updated: false,
-        fetchedAt,
-        objectCount: listStoredObjects(urls).length
-      }
-    }
-    throw formatAuthError(err)
+  if (!updated && lastError && !objectStoreHasData() && !getCachedCalendar(fingerprint)) {
+    throw formatAuthError(lastError)
+  }
+
+  return {
+    updated,
+    fetchedAt,
+    objectCount: listStoredObjects(urls).length
   }
 }
 
