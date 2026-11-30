@@ -421,6 +421,8 @@ const eventContextTags = document.getElementById('event-context-tags') as HTMLEl
 const ctxEventTitle = document.getElementById('ctx-event-title') as HTMLElement
 const ctxEventSubtitle = document.getElementById('ctx-event-subtitle') as HTMLElement
 const eventDetail = document.getElementById('event-detail') as HTMLElement
+const eventDetailCard = document.getElementById('event-detail-card') as HTMLElement
+const eventDetailResize = document.getElementById('event-detail-resize') as HTMLElement
 const eventDetailForm = document.getElementById('event-detail-form') as HTMLFormElement
 const btnCloseDetail = document.getElementById('btn-close-detail') as HTMLButtonElement
 const appPrompt = document.getElementById('app-prompt') as HTMLElement
@@ -456,6 +458,11 @@ const rangeScroll = document.getElementById('range-scroll') as HTMLDivElement
 const rangeGrid = document.getElementById('range-grid') as HTMLDivElement
 const SIDEBAR_KEY = 'caldav-client-sidebar-collapsed'
 const VIEW_KEY = 'caldav-client-view-mode'
+const DETAIL_SIZE_KEY = 'caldav-client-event-detail-size'
+const DETAIL_DEFAULT_W = 720
+const DETAIL_DEFAULT_H = 820
+const DETAIL_MIN_W = 480
+const DETAIL_MIN_H = 420
 const SETTINGS_SECTIONS = [
   'settings-appearance',
   'settings-tags',
@@ -1269,7 +1276,6 @@ function renderSidebarCalendars(): void {
 
   if (groups.length === 0) return
 
-  const activeUrl = defaultCalendarUrl()
   const showGroupLabels = groups.length > 1 || (settings?.accounts || []).length > 1
   let colorIdx = 0
 
@@ -1287,14 +1293,12 @@ function renderSidebarCalendars(): void {
       const row = document.createElement('div')
       row.className = 'cal-item'
       const isOn = calendarIsShown(cal.url)
-      if (cal.url === activeUrl) row.classList.add('active')
       if (!isOn) row.classList.add('dimmed')
 
       const check = document.createElement('input')
       check.type = 'checkbox'
       check.checked = isOn
       check.title = `Show ${cal.displayName}`
-      check.addEventListener('click', (e) => e.stopPropagation())
       check.addEventListener('change', () => {
         void toggleCalendarVisibility(cal, check.checked)
       })
@@ -1308,9 +1312,6 @@ function renderSidebarCalendars(): void {
       name.textContent = cal.displayName
 
       row.append(check, dot, name)
-      row.addEventListener('click', () => {
-        void selectCalendar(cal)
-      })
       host.appendChild(row)
     }
     calList.appendChild(host)
@@ -1344,43 +1345,6 @@ async function toggleCalendarVisibility(cal: CalendarInfo, visible: boolean): Pr
 
   if (firstEnable) {
     // Newly opted into sync — fetch once. Showing/hiding never force-syncs.
-    calendarLoaded = false
-    lastSyncedAt = 0
-    await loadEvents(false)
-    return
-  }
-
-  renderCalendar()
-}
-
-async function selectCalendar(cal: CalendarInfo): Promise<void> {
-  const account =
-    (cal.accountId
-      ? (settings?.accounts || []).find((a) => a.id === cal.accountId)
-      : null) || accountForUrl(cal.url)
-
-  let firstEnable = false
-  if (account && !account.enabledCalendarUrls.includes(cal.url)) {
-    firstEnable = true
-    settings = await api().saveAccount({
-      ...account,
-      enabledCalendarUrls: [...account.enabledCalendarUrls, cal.url]
-    })
-  }
-
-  // Selecting a write target should not hide-filter it.
-  const hidden = (settings?.hiddenCalendarUrls || []).filter((u) => u !== cal.url)
-
-  settings = await api().saveSettings({
-    defaultCalendarUrl: cal.url,
-    calendarUrl: cal.url,
-    calendarDisplayName: cal.displayName,
-    hiddenCalendarUrls: hidden
-  })
-  populateDefaultCalendarSelect()
-  renderSidebarCalendars()
-
-  if (firstEnable) {
     calendarLoaded = false
     lastSyncedAt = 0
     await loadEvents(false)
@@ -3379,6 +3343,100 @@ async function addDetailTagFromInput(): Promise<void> {
   renderSidebarTags()
 }
 
+function clampDetailSize(w: number, h: number): { w: number; h: number } {
+  const maxW = Math.max(DETAIL_MIN_W, window.innerWidth - 32)
+  const maxH = Math.max(DETAIL_MIN_H, window.innerHeight - 40)
+  return {
+    w: Math.min(maxW, Math.max(DETAIL_MIN_W, Math.round(w))),
+    h: Math.min(maxH, Math.max(DETAIL_MIN_H, Math.round(h)))
+  }
+}
+
+function applyEventDetailSize(width?: number, height?: number): void {
+  if (!eventDetailCard) return
+  let w = width
+  let h = height
+  if (w == null || h == null) {
+    try {
+      const raw = localStorage.getItem(DETAIL_SIZE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as { w?: number; h?: number }
+        if (typeof parsed.w === 'number') w = parsed.w
+        if (typeof parsed.h === 'number') h = parsed.h
+      }
+    } catch {
+      /* ignore bad prefs */
+    }
+  }
+  const size = clampDetailSize(w ?? DETAIL_DEFAULT_W, h ?? DETAIL_DEFAULT_H)
+  eventDetailCard.style.width = `${size.w}px`
+  eventDetailCard.style.height = `${size.h}px`
+  eventDetailCard.style.maxWidth = 'none'
+  eventDetailCard.style.maxHeight = 'none'
+}
+
+function saveEventDetailSize(): void {
+  if (!eventDetailCard) return
+  const size = clampDetailSize(eventDetailCard.offsetWidth, eventDetailCard.offsetHeight)
+  try {
+    localStorage.setItem(DETAIL_SIZE_KEY, JSON.stringify(size))
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function bindEventDetailResize(): void {
+  if (!eventDetailCard || !eventDetailResize) return
+  let dragging = false
+  let startX = 0
+  let startY = 0
+  let startW = 0
+  let startH = 0
+
+  const onMove = (e: PointerEvent) => {
+    if (!dragging) return
+    const next = clampDetailSize(startW + (e.clientX - startX), startH + (e.clientY - startY))
+    eventDetailCard.style.width = `${next.w}px`
+    eventDetailCard.style.height = `${next.h}px`
+  }
+
+  const onUp = (e: PointerEvent) => {
+    if (!dragging) return
+    dragging = false
+    eventDetailCard.classList.remove('resizing')
+    try {
+      eventDetailResize.releasePointerCapture(e.pointerId)
+    } catch {
+      /* already released */
+    }
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    saveEventDetailSize()
+  }
+
+  eventDetailResize.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    dragging = true
+    startX = e.clientX
+    startY = e.clientY
+    startW = eventDetailCard.offsetWidth
+    startH = eventDetailCard.offsetHeight
+    eventDetailCard.classList.add('resizing')
+    eventDetailResize.setPointerCapture(e.pointerId)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  })
+
+  window.addEventListener('resize', () => {
+    if (eventDetail.classList.contains('hidden')) return
+    applyEventDetailSize(eventDetailCard.offsetWidth, eventDetailCard.offsetHeight)
+  })
+}
+
 function closeEventDetail(): void {
   if (detailIsNew && detailEventUid) {
     const idx = events.findIndex((e) => e.uid === detailEventUid)
@@ -3400,6 +3458,7 @@ function openEventDetail(uid: string): void {
   if (!ev) return
   closeEventContextMenu()
   closeTagColorPicker()
+  applyEventDetailSize()
   detailEventUid = uid
   detailIsNew = false
 
@@ -3446,6 +3505,7 @@ function openEventDetail(uid: string): void {
 function openCreateEventDetail(start: Date, end: Date): void {
   closeEventContextMenu()
   closeTagColorPicker()
+  applyEventDetailSize()
   const uid = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const calendarUrl = writeTargetCalendarUrl() || undefined
   const ev: CalendarEvent = {
@@ -4682,6 +4742,7 @@ function bindUi(): void {
   })
   btnDeleteDetail.addEventListener('click', () => void deleteDetailEvent())
   btnCloseDetail.addEventListener('click', () => closeEventDetail())
+  bindEventDetailResize()
   // Only dismiss when the gesture started on the backdrop — selecting text and
   // releasing outside the card used to fire click on the overlay and close it.
   let eventDetailBackdropPointer = false

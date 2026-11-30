@@ -962,6 +962,9 @@ html[data-theme='dark'] .time-view-event-resize::after {
 
 .app-prompt-card {
   width: min(420px, 100%);
+  height: auto;
+  min-width: 0;
+  min-height: 0;
   max-height: none;
   overflow: visible;
 }
@@ -1160,11 +1163,6 @@ html[data-theme='dark'] .time-view-event-resize::after {
   padding: 0.35rem 0.25rem;
   border-radius: 8px;
   font-size: 0.88rem;
-  cursor: pointer;
-}
-
-.cal-item.active {
-  background: var(--accent-soft);
 }
 
 .cal-item.dimmed {
@@ -2465,8 +2463,13 @@ select:focus {
 }
 
 .event-detail-card {
-  width: min(560px, 100%);
-  max-height: min(90vh, 680px);
+  position: relative;
+  width: min(720px, calc(100vw - 2rem));
+  height: min(820px, calc(100vh - 2.5rem));
+  min-width: 480px;
+  min-height: 420px;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2.5rem);
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -2475,6 +2478,40 @@ select:focus {
   display: flex;
   flex-direction: column;
   box-shadow: 0 18px 48px rgba(15, 23, 42, 0.22);
+}
+
+.event-detail-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  z-index: 2;
+  touch-action: none;
+}
+
+.event-detail-resize::before {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 10px;
+  height: 10px;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  border-radius: 0 0 3px 0;
+  opacity: 0.75;
+}
+
+.event-detail-resize:hover::before,
+.event-detail-card.resizing .event-detail-resize::before {
+  border-color: var(--accent);
+  opacity: 1;
+}
+
+.event-detail-card.resizing {
+  user-select: none;
 }
 
 .event-detail-header {
