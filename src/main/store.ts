@@ -79,7 +79,8 @@ function newAccountId(): string {
 function defaultAccountLabel(serverUrl: string, username: string): string {
   try {
     const host = new URL(serverUrl).host || serverUrl
-    return username ? `${username}@${host}` : host || 'CalDAV account'
+    // Prefer host alone — email usernames would otherwise become user@domain@host.
+    return host || username || 'CalDAV account'
   } catch {
     return username || serverUrl || 'CalDAV account'
   }
@@ -122,8 +123,18 @@ export function normalizeAccount(raw: Partial<CaldavAccount> & { id?: string }):
   const calendarUrl = (raw.calendarUrl || '').trim()
   let enabled = normalizeEnabledCalendars(raw.enabledCalendarUrls, calendarUrl)
   if (calendarUrl && !enabled.includes(calendarUrl)) enabled = [...enabled, calendarUrl]
-  const label =
-    (raw.label || '').trim() || defaultAccountLabel(serverUrl, username)
+  let label = (raw.label || '').trim()
+  const fallback = defaultAccountLabel(serverUrl, username)
+  try {
+    const host = new URL(serverUrl).host || ''
+    // Rewrite older defaults like user@domain@host → host.
+    if (label && host && username && label === `${username}@${host}`) {
+      label = host
+    }
+  } catch {
+    // keep label
+  }
+  if (!label) label = fallback
   return {
     id: raw.id && raw.id.trim() ? raw.id.trim() : newAccountId(),
     label,

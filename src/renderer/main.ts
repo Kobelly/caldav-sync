@@ -85,7 +85,8 @@ function newLocalId(prefix: string): string {
 function defaultAccountLabel(serverUrl: string, username: string): string {
   try {
     const host = new URL(serverUrl).host || serverUrl
-    return username ? `${username}@${host}` : host || 'CalDAV account'
+    // Prefer host alone — email usernames would otherwise become user@domain@host.
+    return host || username || 'CalDAV account'
   } catch {
     return username || serverUrl || 'CalDAV account'
   }
@@ -98,7 +99,17 @@ function normalizeAccountLocal(raw: Partial<CaldavAccount> & { id?: string }): C
   const calendarUrl = (raw.calendarUrl || '').trim()
   let enabled = normalizeEnabledCalendars(raw.enabledCalendarUrls, calendarUrl)
   if (calendarUrl && !enabled.includes(calendarUrl)) enabled = [...enabled, calendarUrl]
-  const label = (raw.label || '').trim() || defaultAccountLabel(serverUrl, username)
+  let label = (raw.label || '').trim()
+  const fallback = defaultAccountLabel(serverUrl, username)
+  try {
+    const host = new URL(serverUrl).host || ''
+    if (label && host && username && label === `${username}@${host}`) {
+      label = host
+    }
+  } catch {
+    // keep label
+  }
+  if (!label) label = fallback
   return {
     id: raw.id && raw.id.trim() ? raw.id.trim() : newLocalId('acc'),
     label,
@@ -1356,6 +1367,29 @@ function renderAccountCalendarList(calendars: CalendarInfo[]): void {
   }
 }
 
+function accountHostLabel(serverUrl: string): string {
+  try {
+    return new URL(serverUrl).host || serverUrl
+  } catch {
+    return serverUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '') || serverUrl
+  }
+}
+
+function accountDisplayTitle(acc: CaldavAccount): string {
+  const label = (acc.label || '').trim()
+  const host = accountHostLabel(acc.serverUrl)
+  // Avoid duplicated email@host@server labels from older defaults.
+  if (!label || label === `${acc.username}@${host}`) return host || acc.username || 'Account'
+  return label
+}
+
+function calendarOptionLabel(accLabel: string, displayName: string): string {
+  const name = displayName.trim() || 'Calendar'
+  const prefix = accLabel.trim()
+  if (!prefix || prefix === name) return name
+  return `${prefix} — ${name}`
+}
+
 function populateDefaultCalendarSelect(): void {
   const sel = document.getElementById('default-calendar-url') as HTMLSelectElement | null
   if (!sel) return
@@ -1377,33 +1411,48 @@ function populateDefaultCalendarSelect(): void {
     sel.appendChild(opt)
   }
 
-  for (const cal of knownCalendars) {
-    const prefix = cal.accountLabel ? `${cal.accountLabel}: ` : ''
-    add(cal.url, `${prefix}${cal.displayName}`)
-  }
+  const nameByUrl = new Map(knownCalendars.map((c) => [c.url, c.displayName]))
+  const accountsById = new Map((settings?.accounts || []).map((a) => [a.id, a]))
   for (const acc of settings?.accounts || []) {
+    const title = accountDisplayTitle(acc)
     for (const url of acc.enabledCalendarUrls) {
-      add(url, `${acc.label}: ${url}`)
+      add(
+        url,
+        calendarOptionLabel(
+          title,
+          nameByUrl.get(url) ||
+            (acc.calendarUrl === url ? acc.calendarDisplayName : '') ||
+            'Calendar'
+        )
+      )
     }
     if (acc.calendarUrl) {
       add(
         acc.calendarUrl,
-        `${acc.label}: ${acc.calendarDisplayName || acc.calendarUrl}`
+        calendarOptionLabel(
+          title,
+          nameByUrl.get(acc.calendarUrl) || acc.calendarDisplayName || 'Calendar'
+        )
       )
     }
+  }
+  for (const cal of knownCalendars) {
+    const acc = cal.accountId ? accountsById.get(cal.accountId) : undefined
+    const prefix = acc ? accountDisplayTitle(acc) : cal.accountLabel || ''
+    add(cal.url, calendarOptionLabel(prefix, cal.displayName))
   }
 }
 
 function renderAccountList(): void {
-  const host = document.getElementById('account-list') as HTMLDivElement | null
-  if (!host) return
-  host.innerHTML = ''
+  const list = document.getElementById('account-list') as HTMLDivElement | null
+  if (!list) return
+  list.innerHTML = ''
   const accounts = settings?.accounts || []
   if (accounts.length === 0) {
     const empty = document.createElement('div')
-    empty.className = 'cal-list-empty'
-    empty.textContent = 'No accounts yet'
-    host.appendChild(empty)
+    empty.className = 'account-list-empty'
+    empty.textContent = 'No accounts yet — add a CalDAV server to get started.'
+    list.appendChild(empty)
     return
   }
 
@@ -1411,14 +1460,24 @@ function renderAccountList(): void {
     const row = document.createElement('div')
     row.className = 'account-item'
 
+    const icon = document.createElement('div')
+    icon.className = 'account-item-icon'
+    icon.setAttribute('aria-hidden', 'true')
+    icon.innerHTML = '<i class="fa-solid fa-cloud"></i>'
+
     const info = document.createElement('div')
     info.className = 'account-item-info'
     const title = document.createElement('strong')
-    title.textContent = acc.label
+    const titleText = accountDisplayTitle(acc)
+    title.textContent = titleText
     const meta = document.createElement('small')
-    meta.textContent = acc.username
-      ? `${acc.username} · ${acc.enabledCalendarUrls.length} calendar(s)`
-      : `${acc.enabledCalendarUrls.length} calendar(s)`
+    const serverHost = accountHostLabel(acc.serverUrl)
+    const calCount = acc.enabledCalendarUrls.length
+    const calText = calCount === 1 ? '1 calendar' : `${calCount} calendars`
+    const metaParts = [acc.username]
+    if (serverHost && titleText !== serverHost) metaParts.push(serverHost)
+    metaParts.push(calText)
+    meta.textContent = metaParts.filter(Boolean).join(' · ')
     info.append(title, meta)
 
     const actions = document.createElement('div')
@@ -1426,17 +1485,17 @@ function renderAccountList(): void {
     const editBtn = document.createElement('button')
     editBtn.type = 'button'
     editBtn.className = 'text-btn'
-    editBtn.textContent = 'Edit'
+    editBtn.innerHTML = '<i class="fa-solid fa-pen" aria-hidden="true"></i> Edit'
     editBtn.addEventListener('click', () => openAccountEditor(acc))
     const removeBtn = document.createElement('button')
     removeBtn.type = 'button'
-    removeBtn.className = 'text-btn'
-    removeBtn.textContent = 'Remove'
+    removeBtn.className = 'text-btn danger-text-btn'
+    removeBtn.innerHTML = '<i class="fa-solid fa-trash" aria-hidden="true"></i> Remove'
     removeBtn.addEventListener('click', () => void onRemoveAccount(acc.id))
     actions.append(editBtn, removeBtn)
 
-    row.append(info, actions)
-    host.appendChild(row)
+    row.append(icon, info, actions)
+    list.appendChild(row)
   }
 }
 

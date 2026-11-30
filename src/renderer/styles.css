@@ -1907,23 +1907,66 @@ html[data-theme='dark'] .event-chip.tag-colored {
   white-space: nowrap;
 }
 
+.settings-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.settings-section-head h2 {
+  margin: 0 0 0.35rem;
+}
+
+.settings-section-head .settings-section-desc {
+  margin: 0;
+  max-width: 36rem;
+}
+
+.settings-section-head .primary-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .account-list,
 .tag-merge-list {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
-  margin-bottom: 0.75rem;
+  gap: 0.55rem;
+  margin: 0 0 1rem;
+}
+
+.account-list-empty {
+  padding: 1rem 1.1rem;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.4;
 }
 
 .account-item,
 .tag-merge-item {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.55rem 0.65rem;
+  gap: 0.75rem;
+  padding: 0.75rem 0.85rem;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--bg-elevated);
+}
+
+.account-item-icon {
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.95rem;
 }
 
 .account-item-info,
@@ -1932,12 +1975,13 @@ html[data-theme='dark'] .event-chip.tag-colored {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.1rem;
+  gap: 0.15rem;
 }
 
 .account-item-info strong,
 .tag-merge-info strong {
-  font-size: 0.92rem;
+  font-size: 0.95rem;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1956,17 +2000,88 @@ html[data-theme='dark'] .event-chip.tag-colored {
 .tag-merge-actions {
   display: flex;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.2rem;
   flex-shrink: 0;
+}
+
+.account-item-actions .text-btn,
+.tag-merge-actions .text-btn {
+  padding: 0.35rem 0.55rem;
+  font-size: 0.8rem;
+}
+
+.danger-text-btn {
+  color: #dc2626;
+}
+
+.danger-text-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, #dc2626 12%, var(--bg-elevated));
+  border-color: transparent;
+}
+
+.account-defaults {
+  margin-top: 0.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.account-defaults label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: 32rem;
+}
+
+.account-defaults select {
+  width: 100%;
 }
 
 .account-editor,
 .tag-merge-editor {
-  margin-top: 0.85rem;
-  padding: 0.85rem 0.9rem;
+  margin: 0 0 1rem;
+  padding: 1rem 1.05rem;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg-elevated);
+}
+
+.account-editor-fields {
+  margin-bottom: 0.35rem;
+}
+
+.account-editor-toolbar {
+  justify-content: flex-start;
+  margin-top: 0.35rem;
+}
+
+.account-editor-calendars {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin: 0.85rem 0 0.35rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+@media (max-width: 720px) {
+  .settings-section-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-section-head .primary-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .account-item {
+    flex-wrap: wrap;
+  }
+
+  .account-item-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 .tag-merge-editor .tag-color-btn {

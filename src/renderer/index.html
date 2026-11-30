@@ -312,26 +312,34 @@
               </section>
 
               <section class="settings-section" id="settings-account">
-                <h2>Accounts</h2>
-                <p class="settings-section-desc">
-                  Add multiple CalDAV servers. Each account can enable several calendars; new events
-                  go to the default calendar.
-                </p>
-                <div id="account-list" class="account-list"></div>
-                <div class="settings-actions">
+                <div class="settings-section-head">
+                  <div>
+                    <h2>Accounts</h2>
+                    <p class="settings-section-desc">
+                      Connect CalDAV servers. Enable calendars per account; choose where new events
+                      are created below.
+                    </p>
+                  </div>
                   <button type="button" id="btn-add-account" class="primary-btn">
                     <i class="fa-solid fa-plus" aria-hidden="true"></i>
                     Add account
                   </button>
                 </div>
 
+                <div id="account-list" class="account-list"></div>
+
                 <div id="account-editor" class="account-editor hidden">
                   <h3 id="account-editor-title">Add account</h3>
                   <input type="hidden" id="account-edit-id" value="" />
-                  <div class="settings-fields">
+                  <div class="settings-fields account-editor-fields">
                     <label>
                       <span class="field-label">Label</span>
-                      <input id="account-label" type="text" placeholder="Work" autocomplete="off" />
+                      <input
+                        id="account-label"
+                        type="text"
+                        placeholder="Work"
+                        autocomplete="off"
+                      />
                     </label>
                     <label>
                       <span class="field-label"
@@ -363,20 +371,22 @@
                       />
                     </label>
                   </div>
-                  <div class="settings-actions">
+                  <div class="settings-actions account-editor-toolbar">
                     <button type="button" id="btn-test" class="text-btn">
                       <i class="fa-solid fa-plug" aria-hidden="true"></i>
                       Test / List calendars
                     </button>
                   </div>
-                  <div class="field-label" style="margin-top: 0.75rem">Calendars on this account</div>
-                  <div id="account-calendar-list" class="account-calendar-list"></div>
-                  <label style="margin-top: 0.75rem">
-                    <span class="field-label">Default write calendar (this account)</span>
-                    <select id="calendarUrl" name="calendarUrl">
-                      <option value="">Select after listing…</option>
-                    </select>
-                  </label>
+                  <div class="account-editor-calendars">
+                    <div class="field-label">Calendars on this account</div>
+                    <div id="account-calendar-list" class="account-calendar-list"></div>
+                    <label>
+                      <span class="field-label">Write calendar for this account</span>
+                      <select id="calendarUrl" name="calendarUrl">
+                        <option value="">Select after listing…</option>
+                      </select>
+                    </label>
+                  </div>
                   <div class="settings-actions">
                     <button type="button" id="btn-cancel-account" class="text-btn">Cancel</button>
                     <button type="button" id="btn-save-account" class="primary-btn">
@@ -386,19 +396,21 @@
                   </div>
                 </div>
 
-                <label style="margin-top: 1.25rem; display: block">
-                  <span class="field-label">Default calendar for new events</span>
-                  <select id="default-calendar-url" aria-label="Default calendar for new events">
-                    <option value="">None</option>
-                  </select>
-                </label>
-                <!-- Keep form submit for non-account settings -->
-                <div class="settings-actions" style="margin-top: 1rem">
-                  <button type="submit" id="btn-save" class="primary-btn">
-                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
-                    Save other settings
-                  </button>
+                <div class="account-defaults">
+                  <label>
+                    <span class="field-label">Default calendar for new events</span>
+                    <select
+                      id="default-calendar-url"
+                      aria-label="Default calendar for new events"
+                    >
+                      <option value="">None</option>
+                    </select>
+                  </label>
                 </div>
+                <!-- Hidden submit keeps Enter in other settings fields working -->
+                <button type="submit" id="btn-save" class="hidden" tabindex="-1" aria-hidden="true">
+                  Save
+                </button>
               </section>
             </form>
           </div>
