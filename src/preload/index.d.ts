@@ -3,6 +3,8 @@ import type {
   CalendarEvent,
   CalendarEventsResult,
   CalendarInfo,
+  CaldavAccount,
+  CaldavAccountCredentials,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
@@ -20,8 +22,12 @@ export type UpdateProgress = {
 export interface CaldavApi {
   getSettings: () => Promise<CaldavSettings>
   saveSettings: (partial: Partial<CaldavSettings>) => Promise<CaldavSettings>
-  listCalendars: () => Promise<CalendarInfo[]>
-  testConnection: () => Promise<{ ok: true; calendars: CalendarInfo[] }>
+  saveAccount: (account: Partial<CaldavAccount> & { id?: string }) => Promise<CaldavSettings>
+  removeAccount: (accountId: string) => Promise<CaldavSettings>
+  listCalendars: (accountId?: string) => Promise<CalendarInfo[]>
+  testConnection: (
+    target?: string | CaldavAccountCredentials
+  ) => Promise<{ ok: true; calendars: CalendarInfo[] }>
   getCalendarEvents: (rangeStart: string, rangeEnd: string) => Promise<CalendarEventsResult>
   syncCalendarEvents: (
     forceRefresh?: boolean,

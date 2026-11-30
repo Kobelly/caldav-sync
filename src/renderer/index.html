@@ -166,7 +166,7 @@
             </button>
             <button type="button" class="settings-nav-item" data-settings-section="settings-account">
               <i class="fa-solid fa-cloud" aria-hidden="true"></i>
-              Account
+              Accounts
             </button>
           </nav>
         </aside>
@@ -199,10 +199,38 @@
               <section class="settings-section" id="settings-tags">
                 <h2>Tags</h2>
                 <p class="settings-section-desc">
-                  Colors for categories from your calendar. Uncheck <em>Show</em> to hide a tag’s
+                  Colors for categories from your calendars. Uncheck <em>Show</em> to hide a tag’s
                   color and sidebar filter — events stay on the calendar.
                 </p>
                 <div id="settings-tag-list" class="settings-tag-list"></div>
+
+                <h3 style="margin-top: 1.5rem">Merge tags across accounts</h3>
+                <p class="settings-section-desc">
+                  Tags stay different on each server. Merge them here to show one name and color.
+                </p>
+                <div id="tag-merge-list" class="tag-merge-list"></div>
+                <div id="tag-merge-editor" class="tag-merge-editor">
+                  <div class="settings-fields">
+                    <label>
+                      <span class="field-label">Display name</span>
+                      <input id="tag-merge-label" type="text" placeholder="Work" />
+                    </label>
+                    <label>
+                      <span class="field-label">Color</span>
+                      <input id="tag-merge-color" type="color" value="#60a5fa" />
+                    </label>
+                  </div>
+                  <div class="tag-merge-members" id="tag-merge-members"></div>
+                  <div class="settings-actions">
+                    <button type="button" id="btn-add-merge-member" class="text-btn">
+                      <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                      Add tag from account
+                    </button>
+                    <button type="button" id="btn-save-tag-merge" class="primary-btn">
+                      Save merge
+                    </button>
+                  </div>
+                </div>
               </section>
 
               <section class="settings-section" id="settings-schedule">
@@ -276,55 +304,91 @@
               </section>
 
               <section class="settings-section" id="settings-account">
-                <h2>Account</h2>
-                <p class="settings-section-desc">Connect to your CalDAV server and pick a calendar.</p>
-                <div class="settings-fields">
-                  <label>
-                    <span class="field-label"
-                      ><i class="fa-solid fa-server" aria-hidden="true"></i> Server URL</span
-                    >
-                    <input
-                      id="serverUrl"
-                      name="serverUrl"
-                      type="url"
-                      placeholder="https://caldav.kobelly.be/"
-                      autocomplete="url"
-                    />
-                  </label>
-                  <label>
-                    <span class="field-label"
-                      ><i class="fa-solid fa-user" aria-hidden="true"></i> Username</span
-                    >
-                    <input id="username" name="username" type="text" autocomplete="username" />
-                  </label>
-                  <label>
-                    <span class="field-label"
-                      ><i class="fa-solid fa-key" aria-hidden="true"></i> Password</span
-                    >
-                    <input
-                      id="password"
-                      name="password"
-                      type="password"
-                      autocomplete="current-password"
-                    />
-                  </label>
-                  <label>
-                    <span class="field-label"
-                      ><i class="fa-solid fa-calendar" aria-hidden="true"></i> Calendar</span
-                    >
+                <h2>Accounts</h2>
+                <p class="settings-section-desc">
+                  Add multiple CalDAV servers. Each account can enable several calendars; new events
+                  go to the default calendar.
+                </p>
+                <div id="account-list" class="account-list"></div>
+                <div class="settings-actions">
+                  <button type="button" id="btn-add-account" class="primary-btn">
+                    <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                    Add account
+                  </button>
+                </div>
+
+                <div id="account-editor" class="account-editor hidden">
+                  <h3 id="account-editor-title">Add account</h3>
+                  <input type="hidden" id="account-edit-id" value="" />
+                  <div class="settings-fields">
+                    <label>
+                      <span class="field-label">Label</span>
+                      <input id="account-label" type="text" placeholder="Work" autocomplete="off" />
+                    </label>
+                    <label>
+                      <span class="field-label"
+                        ><i class="fa-solid fa-server" aria-hidden="true"></i> Server URL</span
+                      >
+                      <input
+                        id="serverUrl"
+                        name="serverUrl"
+                        type="url"
+                        placeholder="https://caldav.example/"
+                        autocomplete="url"
+                      />
+                    </label>
+                    <label>
+                      <span class="field-label"
+                        ><i class="fa-solid fa-user" aria-hidden="true"></i> Username</span
+                      >
+                      <input id="username" name="username" type="text" autocomplete="username" />
+                    </label>
+                    <label>
+                      <span class="field-label"
+                        ><i class="fa-solid fa-key" aria-hidden="true"></i> Password</span
+                      >
+                      <input
+                        id="password"
+                        name="password"
+                        type="password"
+                        autocomplete="current-password"
+                      />
+                    </label>
+                  </div>
+                  <div class="settings-actions">
+                    <button type="button" id="btn-test" class="text-btn">
+                      <i class="fa-solid fa-plug" aria-hidden="true"></i>
+                      Test / List calendars
+                    </button>
+                  </div>
+                  <div class="field-label" style="margin-top: 0.75rem">Calendars on this account</div>
+                  <div id="account-calendar-list" class="account-calendar-list"></div>
+                  <label style="margin-top: 0.75rem">
+                    <span class="field-label">Default write calendar (this account)</span>
                     <select id="calendarUrl" name="calendarUrl">
-                      <option value="">Connect to list calendars…</option>
+                      <option value="">Select after listing…</option>
                     </select>
                   </label>
+                  <div class="settings-actions">
+                    <button type="button" id="btn-cancel-account" class="text-btn">Cancel</button>
+                    <button type="button" id="btn-save-account" class="primary-btn">
+                      <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
+                      Save account
+                    </button>
+                  </div>
                 </div>
-                <div class="settings-actions">
-                  <button type="button" id="btn-test" class="text-btn">
-                    <i class="fa-solid fa-plug" aria-hidden="true"></i>
-                    Test / List calendars
-                  </button>
+
+                <label style="margin-top: 1.25rem; display: block">
+                  <span class="field-label">Default calendar for new events</span>
+                  <select id="default-calendar-url" aria-label="Default calendar for new events">
+                    <option value="">None</option>
+                  </select>
+                </label>
+                <!-- Keep form submit for non-account settings -->
+                <div class="settings-actions" style="margin-top: 1rem">
                   <button type="submit" id="btn-save" class="primary-btn">
                     <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
-                    Save
+                    Save other settings
                   </button>
                 </div>
               </section>

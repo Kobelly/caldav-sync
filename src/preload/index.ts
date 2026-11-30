@@ -4,6 +4,8 @@ import type {
   CalendarEvent,
   CalendarEventsResult,
   CalendarInfo,
+  CaldavAccount,
+  CaldavAccountCredentials,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
@@ -22,9 +24,16 @@ const api = {
   getSettings: (): Promise<CaldavSettings> => ipcRenderer.invoke('settings:get'),
   saveSettings: (partial: Partial<CaldavSettings>): Promise<CaldavSettings> =>
     ipcRenderer.invoke('settings:save', partial),
-  listCalendars: (): Promise<CalendarInfo[]> => ipcRenderer.invoke('caldav:listCalendars'),
-  testConnection: (): Promise<{ ok: true; calendars: CalendarInfo[] }> =>
-    ipcRenderer.invoke('caldav:testConnection'),
+  saveAccount: (account: Partial<CaldavAccount> & { id?: string }): Promise<CaldavSettings> =>
+    ipcRenderer.invoke('settings:saveAccount', account),
+  removeAccount: (accountId: string): Promise<CaldavSettings> =>
+    ipcRenderer.invoke('settings:removeAccount', accountId),
+  listCalendars: (accountId?: string): Promise<CalendarInfo[]> =>
+    ipcRenderer.invoke('caldav:listCalendars', accountId),
+  testConnection: (
+    target?: string | CaldavAccountCredentials
+  ): Promise<{ ok: true; calendars: CalendarInfo[] }> =>
+    ipcRenderer.invoke('caldav:testConnection', target),
   getCalendarEvents: (rangeStart: string, rangeEnd: string): Promise<CalendarEventsResult> =>
     ipcRenderer.invoke('caldav:getCalendarEvents', rangeStart, rangeEnd),
   syncCalendarEvents: (

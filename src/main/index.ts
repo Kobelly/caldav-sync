@@ -1,7 +1,14 @@
 import { app, BrowserWindow, ipcMain, Menu, nativeImage } from 'electron'
 import { existsSync } from 'fs'
 import { join } from 'path'
-import { getSettings, saveSettings, CaldavSettings } from './store'
+import {
+  getSettings,
+  saveSettings,
+  saveAccount,
+  removeAccount,
+  CaldavSettings,
+  CaldavAccount
+} from './store'
 import {
   createEvent,
   deleteEvent,
@@ -11,6 +18,7 @@ import {
   testConnection,
   updateEvent
 } from './caldav'
+import type { CaldavAccountCredentials } from '../shared/types'
 import {
   checkForUpdates,
   downloadUpdate,
@@ -78,8 +86,18 @@ function registerIpc(): void {
     return next
   })
 
-  ipcMain.handle('caldav:listCalendars', async () => listCalendars())
-  ipcMain.handle('caldav:testConnection', async () => testConnection())
+  ipcMain.handle('settings:saveAccount', (_event, account: Partial<CaldavAccount> & { id?: string }) =>
+    saveAccount(account)
+  )
+  ipcMain.handle('settings:removeAccount', (_event, accountId: string) => removeAccount(accountId))
+
+  ipcMain.handle('caldav:listCalendars', async (_event, accountId?: string) =>
+    listCalendars(accountId)
+  )
+  ipcMain.handle(
+    'caldav:testConnection',
+    async (_event, target?: string | CaldavAccountCredentials) => testConnection(target)
+  )
   ipcMain.handle(
     'caldav:getCalendarEvents',
     async (_event, rangeStart: string, rangeEnd: string) =>

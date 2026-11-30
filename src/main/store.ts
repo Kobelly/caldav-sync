@@ -1,9 +1,20 @@
+import { randomUUID } from 'crypto'
 import { app } from 'electron'
 import Store from 'electron-store'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
-import type { CalendarEvent, CaldavSettings, WeekdayIndex } from '../shared/types'
-import { clearObjectStore, ensureObjectStoreFingerprint } from './object-store'
+import type {
+  CalendarEvent,
+  CaldavAccount,
+  CaldavSettings,
+  TagMerge,
+  WeekdayIndex
+} from '../shared/types'
+import {
+  clearObjectStore,
+  setObjectStoreFingerprint,
+  removeStoredObjectsByCalendarUrls
+} from './object-store'
 import {
   DEFAULT_WORK_DAYS,
   DEFAULT_WORK_DAY_END,
@@ -11,7 +22,7 @@ import {
   WORK_TIME_STEP_MINUTES
 } from '../shared/types'
 
-export type { CaldavSettings }
+export type { CaldavSettings, CaldavAccount }
 
 function normalizeWorkDays(raw: unknown): WeekdayIndex[] {
   if (!Array.isArray(raw)) return [...DEFAULT_WORK_DAYS]
@@ -57,17 +68,165 @@ function normalizeWorkMinutes(
   return Math.min(max, Math.max(min, snapped))
 }
 
+function newAccountId(): string {
+  try {
+    return randomUUID()
+  } catch {
+    return `acc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  }
+}
+
+function defaultAccountLabel(serverUrl: string, username: string): string {
+  try {
+    const host = new URL(serverUrl).host || serverUrl
+    return username ? `${username}@${host}` : host || 'CalDAV account'
+  } catch {
+    return username || serverUrl || 'CalDAV account'
+  }
+}
+
+function normalizeTagMerges(raw: unknown): TagMerge[] {
+  if (!Array.isArray(raw)) return []
+  const out: TagMerge[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as TagMerge
+    const id = typeof row.id === 'string' && row.id ? row.id : newAccountId()
+    const label = typeof row.label === 'string' ? row.label.trim() : ''
+    const color = typeof row.color === 'string' ? row.color.trim() : ''
+    if (!label || !color) continue
+    const members: TagMerge['members'] = []
+    const seen = new Set<string>()
+    if (Array.isArray(row.members)) {
+      for (const m of row.members) {
+        if (!m || typeof m !== 'object') continue
+        const accountId = typeof m.accountId === 'string' ? m.accountId.trim() : ''
+        const rawTag = typeof m.rawTag === 'string' ? m.rawTag.trim() : ''
+        if (!accountId || !rawTag) continue
+        const key = `${accountId}\0${rawTag}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        members.push({ accountId, rawTag })
+      }
+    }
+    if (members.length === 0) continue
+    out.push({ id, label, color, members })
+  }
+  return out
+}
+
+export function normalizeAccount(raw: Partial<CaldavAccount> & { id?: string }): CaldavAccount {
+  const serverUrl = (raw.serverUrl || '').trim()
+  const username = (raw.username || '').trim()
+  const password = raw.password || ''
+  const calendarUrl = (raw.calendarUrl || '').trim()
+  let enabled = normalizeEnabledCalendars(raw.enabledCalendarUrls, calendarUrl)
+  if (calendarUrl && !enabled.includes(calendarUrl)) enabled = [...enabled, calendarUrl]
+  const label =
+    (raw.label || '').trim() || defaultAccountLabel(serverUrl, username)
+  return {
+    id: raw.id && raw.id.trim() ? raw.id.trim() : newAccountId(),
+    label,
+    serverUrl,
+    username,
+    password,
+    enabledCalendarUrls: enabled,
+    calendarUrl,
+    calendarDisplayName: (raw.calendarDisplayName || '').trim()
+  }
+}
+
+function normalizeAccounts(raw: unknown): CaldavAccount[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((a): a is Partial<CaldavAccount> => Boolean(a) && typeof a === 'object')
+    .map((a) => normalizeAccount(a))
+}
+
+function migrateLegacyToAccounts(saved: Partial<CaldavSettings> | undefined): {
+  accounts: CaldavAccount[]
+  defaultCalendarUrl: string
+} {
+  const existing = normalizeAccounts(saved?.accounts)
+  if (existing.length > 0) {
+    const defaultCalendarUrl =
+      (saved?.defaultCalendarUrl || '').trim() ||
+      existing.find((a) => a.calendarUrl)?.calendarUrl ||
+      existing.flatMap((a) => a.enabledCalendarUrls)[0] ||
+      ''
+    return { accounts: existing, defaultCalendarUrl }
+  }
+
+  const serverUrl = (saved?.serverUrl || '').trim()
+  const username = (saved?.username || '').trim()
+  const password = saved?.password || ''
+  if (!serverUrl || !username || !password) {
+    return { accounts: [], defaultCalendarUrl: (saved?.defaultCalendarUrl || '').trim() }
+  }
+
+  const calendarUrl = (saved?.calendarUrl || '').trim()
+  const enabled = normalizeEnabledCalendars(saved?.enabledCalendarUrls, calendarUrl)
+  const account = normalizeAccount({
+    id: newAccountId(),
+    label: defaultAccountLabel(serverUrl, username),
+    serverUrl,
+    username,
+    password,
+    enabledCalendarUrls: enabled,
+    calendarUrl,
+    calendarDisplayName: (saved?.calendarDisplayName || '').trim()
+  })
+  return {
+    accounts: [account],
+    defaultCalendarUrl: calendarUrl || account.enabledCalendarUrls[0] || ''
+  }
+}
+
+/** Keep legacy top-level fields mirrored from accounts for older code paths. */
+function mirrorLegacyAccountFields(
+  accounts: CaldavAccount[],
+  defaultCalendarUrl: string
+): Pick<
+  CaldavSettings,
+  | 'serverUrl'
+  | 'username'
+  | 'password'
+  | 'calendarUrl'
+  | 'calendarDisplayName'
+  | 'enabledCalendarUrls'
+> {
+  const allEnabled = [...new Set(accounts.flatMap((a) => a.enabledCalendarUrls))]
+  const primary =
+    accounts.find((a) => a.enabledCalendarUrls.includes(defaultCalendarUrl)) ||
+    accounts.find((a) => a.calendarUrl) ||
+    accounts[0]
+  return {
+    serverUrl: primary?.serverUrl || '',
+    username: primary?.username || '',
+    password: primary?.password || '',
+    calendarUrl: defaultCalendarUrl || primary?.calendarUrl || '',
+    calendarDisplayName:
+      primary?.calendarDisplayName ||
+      (defaultCalendarUrl ? primary?.label || '' : '') ||
+      '',
+    enabledCalendarUrls: allEnabled
+  }
+}
+
 const defaults: CaldavSettings = {
   serverUrl: '',
   username: '',
   password: '',
   calendarUrl: '',
   calendarDisplayName: '',
+  accounts: [],
+  defaultCalendarUrl: '',
   theme: 'light',
   tagColors: {},
   hiddenTags: [],
   suppressedTags: [],
   tagOrder: [],
+  tagMerges: [],
   enabledCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
@@ -178,7 +337,8 @@ function migrateLegacyUserData(): void {
   const appData = app.getPath('appData')
   const currentSettings = store.get('settings')
   const currentHasCreds = Boolean(
-    currentSettings?.serverUrl && currentSettings?.username && currentSettings?.password
+    (currentSettings?.accounts && currentSettings.accounts.length > 0) ||
+      (currentSettings?.serverUrl && currentSettings?.username && currentSettings?.password)
   )
 
   for (const name of LEGACY_USER_DATA_NAMES) {
@@ -214,23 +374,12 @@ function migrateLegacyUserData(): void {
     if (readCacheFile(cacheFilePath(currentRoot))) continue
 
     const saved = store.get('settings')
-    const settings: CaldavSettings = { ...defaults, ...saved }
-    if (!settings.serverUrl || !settings.username || !settings.password) continue
+    const settings = hydrateSettings(saved)
+    if (!hasAnyCredentials(settings)) continue
 
-    const urls =
-      Array.isArray(settings.enabledCalendarUrls) && settings.enabledCalendarUrls.length > 0
-        ? settings.enabledCalendarUrls
-        : settings.calendarUrl
-          ? [settings.calendarUrl]
-          : []
-    const fingerprint = [
-      settings.serverUrl.replace(/\/+$/, ''),
-      settings.username,
-      ...[...urls].sort()
-    ].join('|')
-
+    const fingerprint = eventCacheFingerprint(settings)
     const legacySettings = legacyEmbedded?.settings
-      ? { ...defaults, ...legacyEmbedded.settings }
+      ? hydrateSettings(legacyEmbedded.settings)
       : null
     const accountMatches = legacySettings ? sameAccountSettings(settings, legacySettings) : false
     if (legacyCache.fingerprint !== fingerprint && !accountMatches) continue
@@ -264,7 +413,6 @@ function migrateEmbeddedStoreCache(): void {
       writeCacheFile(embedded)
       memoryCache = embedded
     } catch {
-      // keep embedded as fallback until file write works
       didMigrateEmbedded = false
       return
     }
@@ -277,28 +425,74 @@ function ensureCacheMigrated(): void {
   migrateEmbeddedStoreCache()
 }
 
-export function eventCacheFingerprint(settings: CaldavSettings = getSettings()): string {
-  const urls =
-    settings.enabledCalendarUrls.length > 0
-      ? settings.enabledCalendarUrls
-      : settings.calendarUrl
-        ? [settings.calendarUrl]
-        : []
-  return [
-    settings.serverUrl.replace(/\/+$/, ''),
-    settings.username,
-    ...[...urls].sort()
-  ].join('|')
+function hydrateSettings(saved: Partial<CaldavSettings> | undefined): CaldavSettings {
+  const workDayStart = normalizeWorkMinutes(
+    saved?.workDayStart,
+    DEFAULT_WORK_DAY_START,
+    0,
+    24 * 60 - WORK_TIME_STEP_MINUTES
+  )
+  let workDayEnd = normalizeWorkMinutes(
+    saved?.workDayEnd,
+    DEFAULT_WORK_DAY_END,
+    WORK_TIME_STEP_MINUTES,
+    24 * 60
+  )
+  if (workDayEnd <= workDayStart) {
+    workDayEnd = Math.min(24 * 60, workDayStart + WORK_TIME_STEP_MINUTES)
+  }
+
+  const { accounts, defaultCalendarUrl } = migrateLegacyToAccounts(saved)
+  const legacyMirror = mirrorLegacyAccountFields(accounts, defaultCalendarUrl)
+
+  return {
+    ...defaults,
+    ...saved,
+    ...legacyMirror,
+    accounts,
+    defaultCalendarUrl,
+    tagColors: { ...(saved?.tagColors || {}) },
+    hiddenTags: Array.isArray(saved?.hiddenTags) ? saved.hiddenTags : [],
+    suppressedTags: Array.isArray(saved?.suppressedTags) ? saved.suppressedTags : [],
+    tagOrder: normalizeTagOrder(saved?.tagOrder),
+    tagMerges: normalizeTagMerges(saved?.tagMerges),
+    workDayStart,
+    workDayEnd,
+    workDays: normalizeWorkDays(saved?.workDays),
+    autoCheckUpdates: saved?.autoCheckUpdates !== false,
+    autoDownloadUpdates: Boolean(saved?.autoDownloadUpdates),
+    allowPrereleaseUpdates: Boolean(saved?.allowPrereleaseUpdates),
+    lastUpdateCheckAt:
+      typeof saved?.lastUpdateCheckAt === 'number' ? saved.lastUpdateCheckAt : null
+  }
 }
 
-function cacheMatchesFingerprint(
-  entry: CalendarCacheEntry,
-  fingerprint: string
-): boolean {
-  if (entry.fingerprint === fingerprint) return true
-  // Allow account-level reuse when calendar URL set only changed order/content slightly:
-  // fingerprint is authoritative; mismatch = no match.
-  return false
+export function allEnabledCalendarUrls(settings: CaldavSettings = getSettings()): string[] {
+  const fromAccounts = settings.accounts.flatMap((a) => a.enabledCalendarUrls)
+  if (fromAccounts.length > 0) return [...new Set(fromAccounts)]
+  return settings.enabledCalendarUrls.length > 0
+    ? settings.enabledCalendarUrls
+    : settings.calendarUrl
+      ? [settings.calendarUrl]
+      : []
+}
+
+export function eventCacheFingerprint(settings: CaldavSettings = getSettings()): string {
+  const parts = settings.accounts
+    .map(
+      (a) =>
+        `${a.id}|${a.serverUrl.replace(/\/+$/, '')}|${a.username}|${[...a.enabledCalendarUrls].sort().join(',')}`
+    )
+    .sort()
+  if (parts.length === 0) {
+    const urls = allEnabledCalendarUrls(settings)
+    return [
+      settings.serverUrl.replace(/\/+$/, ''),
+      settings.username,
+      ...[...urls].sort()
+    ].join('|')
+  }
+  return parts.join('||')
 }
 
 export function getCachedCalendar(
@@ -310,11 +504,10 @@ export function getCachedCalendar(
     memoryCache = readCacheFile(cacheFilePath())
   }
   if (!memoryCache) {
-    // Last-resort: legacy key still present if file migrate failed
     memoryCache = parseCacheEntry(store.get('calendarCache') ?? null)
   }
   if (!memoryCache) return null
-  if (!cacheMatchesFingerprint(memoryCache, fingerprint)) return null
+  if (memoryCache.fingerprint !== fingerprint) return null
   return memoryCache
 }
 
@@ -346,10 +539,6 @@ export function clearEventCache(): void {
   if (store.get('eventCache')) store.delete('eventCache')
 }
 
-/**
- * After local writes, keep serving disk cache but mark it stale so the next
- * soft/auto refresh revalidates instead of wiping the local copy on quit.
- */
 export function invalidateEventCache(fingerprint = eventCacheFingerprint()): void {
   const entry = getCachedCalendar(fingerprint)
   if (!entry) return
@@ -364,42 +553,53 @@ export function invalidateEventCache(fingerprint = eventCacheFingerprint()): voi
 
 export function getSettings(): CaldavSettings {
   ensureCacheMigrated()
-  const saved = store.get('settings')
-  const workDayStart = normalizeWorkMinutes(
-    saved?.workDayStart,
-    DEFAULT_WORK_DAY_START,
-    0,
-    24 * 60 - WORK_TIME_STEP_MINUTES
-  )
-  let workDayEnd = normalizeWorkMinutes(
-    saved?.workDayEnd,
-    DEFAULT_WORK_DAY_END,
-    WORK_TIME_STEP_MINUTES,
-    24 * 60
-  )
-  if (workDayEnd <= workDayStart) {
-    workDayEnd = Math.min(24 * 60, workDayStart + WORK_TIME_STEP_MINUTES)
+  const hydrated = hydrateSettings(store.get('settings'))
+  // Persist migration so accounts[] exists on disk
+  const raw = store.get('settings')
+  if (
+    (!Array.isArray(raw?.accounts) || raw.accounts.length === 0) &&
+    hydrated.accounts.length > 0
+  ) {
+    store.set('settings', hydrated)
   }
-  const calendarUrl = saved?.calendarUrl || ''
-  let enabledCalendarUrls = normalizeEnabledCalendars(saved?.enabledCalendarUrls, calendarUrl)
-  if (enabledCalendarUrls.length === 0 && calendarUrl) enabledCalendarUrls = [calendarUrl]
-  return {
-    ...defaults,
-    ...saved,
-    tagColors: { ...(saved?.tagColors || {}) },
-    hiddenTags: Array.isArray(saved?.hiddenTags) ? saved.hiddenTags : [],
-    suppressedTags: Array.isArray(saved?.suppressedTags) ? saved.suppressedTags : [],
-    tagOrder: normalizeTagOrder(saved?.tagOrder),
-    enabledCalendarUrls,
-    workDayStart,
-    workDayEnd,
-    workDays: normalizeWorkDays(saved?.workDays),
-    autoCheckUpdates: saved?.autoCheckUpdates !== false,
-    autoDownloadUpdates: Boolean(saved?.autoDownloadUpdates),
-    allowPrereleaseUpdates: Boolean(saved?.allowPrereleaseUpdates),
-    lastUpdateCheckAt:
-      typeof saved?.lastUpdateCheckAt === 'number' ? saved.lastUpdateCheckAt : null
-  }
+  return hydrated
+}
+
+export function accountById(
+  id: string,
+  settings: CaldavSettings = getSettings()
+): CaldavAccount | null {
+  return settings.accounts.find((a) => a.id === id) || null
+}
+
+export function accountForCalendarUrl(
+  calendarUrl: string | undefined,
+  settings: CaldavSettings = getSettings()
+): CaldavAccount | null {
+  if (!calendarUrl) return null
+  return (
+    settings.accounts.find((a) => a.enabledCalendarUrls.includes(calendarUrl)) ||
+    settings.accounts.find((a) => a.calendarUrl === calendarUrl) ||
+    null
+  )
+}
+
+export function hasAnyCredentials(settings: CaldavSettings = getSettings()): boolean {
+  if (settings.accounts.some((a) => a.serverUrl && a.username && a.password)) return true
+  return Boolean(settings.serverUrl && settings.username && settings.password)
+}
+
+/** @deprecated Prefer hasAnyCredentials / account credentials */
+export function hasCredentials(settings: CaldavSettings = getSettings()): boolean {
+  return hasAnyCredentials(settings)
+}
+
+function accountCalendarUrls(account: CaldavAccount): string[] {
+  return [
+    ...new Set(
+      [...account.enabledCalendarUrls, account.calendarUrl].filter((u) => Boolean(u))
+    )
+  ]
 }
 
 export function saveSettings(partial: Partial<CaldavSettings>): CaldavSettings {
@@ -407,6 +607,10 @@ export function saveSettings(partial: Partial<CaldavSettings>): CaldavSettings {
   const nextPartial = { ...partial }
   if (partial.workDays !== undefined) nextPartial.workDays = normalizeWorkDays(partial.workDays)
   if (partial.tagOrder !== undefined) nextPartial.tagOrder = normalizeTagOrder(partial.tagOrder)
+  if (partial.tagMerges !== undefined) nextPartial.tagMerges = normalizeTagMerges(partial.tagMerges)
+  if (partial.accounts !== undefined) {
+    nextPartial.accounts = normalizeAccounts(partial.accounts)
+  }
   if (partial.enabledCalendarUrls !== undefined) {
     nextPartial.enabledCalendarUrls = normalizeEnabledCalendars(partial.enabledCalendarUrls)
   }
@@ -426,54 +630,161 @@ export function saveSettings(partial: Partial<CaldavSettings>): CaldavSettings {
       24 * 60
     )
   }
+
+  let accounts =
+    nextPartial.accounts !== undefined
+      ? (nextPartial.accounts as CaldavAccount[])
+      : current.accounts
+
+  // Legacy single-field writes: patch the primary / matching account
+  if (
+    partial.accounts === undefined &&
+    (partial.serverUrl !== undefined ||
+      partial.username !== undefined ||
+      partial.password !== undefined ||
+      partial.calendarUrl !== undefined ||
+      partial.enabledCalendarUrls !== undefined ||
+      partial.calendarDisplayName !== undefined)
+  ) {
+    if (accounts.length === 0) {
+      const draft = normalizeAccount({
+        serverUrl: partial.serverUrl ?? current.serverUrl,
+        username: partial.username ?? current.username,
+        password: partial.password ?? current.password,
+        calendarUrl: partial.calendarUrl ?? current.calendarUrl,
+        calendarDisplayName: partial.calendarDisplayName ?? current.calendarDisplayName,
+        enabledCalendarUrls:
+          partial.enabledCalendarUrls ?? current.enabledCalendarUrls
+      })
+      if (draft.serverUrl && draft.username && draft.password) accounts = [draft]
+    } else {
+      const primary =
+        accounts.find((a) => a.enabledCalendarUrls.includes(current.defaultCalendarUrl)) ||
+        accounts[0]
+      accounts = accounts.map((a) => {
+        if (a.id !== primary.id) return a
+        return normalizeAccount({
+          ...a,
+          serverUrl: partial.serverUrl ?? a.serverUrl,
+          username: partial.username ?? a.username,
+          password: partial.password ?? a.password,
+          calendarUrl: partial.calendarUrl ?? a.calendarUrl,
+          calendarDisplayName: partial.calendarDisplayName ?? a.calendarDisplayName,
+          enabledCalendarUrls: partial.enabledCalendarUrls ?? a.enabledCalendarUrls
+        })
+      })
+    }
+  }
+
+  let defaultCalendarUrl =
+    partial.defaultCalendarUrl !== undefined
+      ? partial.defaultCalendarUrl.trim()
+      : current.defaultCalendarUrl
+  if (partial.calendarUrl !== undefined && partial.defaultCalendarUrl === undefined) {
+    defaultCalendarUrl = partial.calendarUrl.trim()
+  }
+  const allEnabled = [...new Set(accounts.flatMap((a) => a.enabledCalendarUrls))]
+  if (defaultCalendarUrl && !allEnabled.includes(defaultCalendarUrl)) {
+    defaultCalendarUrl = allEnabled[0] || ''
+  }
+  if (!defaultCalendarUrl && allEnabled.length > 0) defaultCalendarUrl = allEnabled[0]
+
+  const legacyMirror = mirrorLegacyAccountFields(accounts, defaultCalendarUrl)
+
   const next: CaldavSettings = {
     ...current,
     ...nextPartial,
+    ...legacyMirror,
+    accounts,
+    defaultCalendarUrl,
     tagColors: partial.tagColors !== undefined ? { ...partial.tagColors } : current.tagColors,
     hiddenTags: partial.hiddenTags !== undefined ? partial.hiddenTags : current.hiddenTags,
     suppressedTags:
       partial.suppressedTags !== undefined ? partial.suppressedTags : current.suppressedTags,
     tagOrder:
       partial.tagOrder !== undefined ? normalizeTagOrder(partial.tagOrder) : current.tagOrder,
-    enabledCalendarUrls:
-      partial.enabledCalendarUrls !== undefined
-        ? normalizeEnabledCalendars(partial.enabledCalendarUrls)
-        : current.enabledCalendarUrls,
+    tagMerges:
+      partial.tagMerges !== undefined ? normalizeTagMerges(partial.tagMerges) : current.tagMerges,
     workDays:
       partial.workDays !== undefined ? normalizeWorkDays(partial.workDays) : current.workDays
-  }
-  if (next.calendarUrl && !next.enabledCalendarUrls.includes(next.calendarUrl)) {
-    next.enabledCalendarUrls = [...next.enabledCalendarUrls, next.calendarUrl]
   }
   if (next.workDayEnd <= next.workDayStart) {
     next.workDayEnd = Math.min(24 * 60, next.workDayStart + WORK_TIME_STEP_MINUTES)
   }
+
   const prev = current
   store.set('settings', next)
-  // Drop calendar cache when account / visible calendars change
-  if (
-    prev.serverUrl !== next.serverUrl ||
-    prev.username !== next.username ||
-    prev.calendarUrl !== next.calendarUrl ||
-    prev.enabledCalendarUrls.join('\0') !== next.enabledCalendarUrls.join('\0')
+
+  // Selective object-store cleanup — never wipe unrelated accounts
+  const prevById = new Map(prev.accounts.map((a) => [a.id, a]))
+  const nextById = new Map(next.accounts.map((a) => [a.id, a]))
+  const urlsToClear = new Set<string>()
+
+  for (const [id, prevAcc] of prevById) {
+    const nextAcc = nextById.get(id)
+    if (!nextAcc) {
+      for (const url of accountCalendarUrls(prevAcc)) urlsToClear.add(url)
+      continue
+    }
+    const credsChanged =
+      prevAcc.serverUrl.replace(/\/+$/, '') !== nextAcc.serverUrl.replace(/\/+$/, '') ||
+      prevAcc.username !== nextAcc.username ||
+      prevAcc.password !== nextAcc.password
+    if (credsChanged) {
+      for (const url of accountCalendarUrls(prevAcc)) urlsToClear.add(url)
+      continue
+    }
+    const prevUrls = new Set(accountCalendarUrls(prevAcc))
+    const nextUrls = new Set(accountCalendarUrls(nextAcc))
+    for (const url of prevUrls) {
+      if (!nextUrls.has(url)) urlsToClear.add(url)
+    }
+  }
+
+  if (urlsToClear.size > 0) {
+    removeStoredObjectsByCalendarUrls([...urlsToClear])
+    clearEventCache()
+  } else if (
+    prev.defaultCalendarUrl !== next.defaultCalendarUrl ||
+    allEnabledCalendarUrls(prev).join('\0') !== allEnabledCalendarUrls(next).join('\0')
   ) {
     clearEventCache()
-    clearObjectStore()
-    ensureObjectStoreFingerprint(
-      [
-        next.serverUrl.replace(/\/+$/, ''),
-        next.username,
-        ...(next.enabledCalendarUrls.length
-          ? [...next.enabledCalendarUrls].sort()
-          : next.calendarUrl
-            ? [next.calendarUrl]
-            : [])
-      ].join('|')
-    )
   }
+
+  setObjectStoreFingerprint(eventCacheFingerprint(next))
   return next
 }
 
-export function hasCredentials(settings: CaldavSettings = getSettings()): boolean {
-  return Boolean(settings.serverUrl && settings.username && settings.password)
+export function saveAccount(input: Partial<CaldavAccount> & { id?: string }): CaldavSettings {
+  const current = getSettings()
+  const account = normalizeAccount(input)
+  const idx = current.accounts.findIndex((a) => a.id === account.id)
+  const accounts =
+    idx >= 0
+      ? current.accounts.map((a, i) => (i === idx ? account : a))
+      : [...current.accounts, account]
+  let defaultCalendarUrl = current.defaultCalendarUrl
+  if (!defaultCalendarUrl) {
+    defaultCalendarUrl = account.calendarUrl || account.enabledCalendarUrls[0] || ''
+  }
+  return saveSettings({ accounts, defaultCalendarUrl })
+}
+
+export function removeAccount(accountId: string): CaldavSettings {
+  const current = getSettings()
+  const removed = current.accounts.find((a) => a.id === accountId)
+  const accounts = current.accounts.filter((a) => a.id !== accountId)
+  let defaultCalendarUrl = current.defaultCalendarUrl
+  if (removed && removed.enabledCalendarUrls.includes(defaultCalendarUrl)) {
+    defaultCalendarUrl =
+      accounts.flatMap((a) => a.enabledCalendarUrls)[0] || accounts[0]?.calendarUrl || ''
+  }
+  // Drop tag-merge members that pointed at the removed account
+  const tagMerges = current.tagMerges
+    .map((m) => ({
+      ...m,
+      members: m.members.filter((mem) => mem.accountId !== accountId)
+    }))
+    .filter((m) => m.members.length > 0)
+  return saveSettings({ accounts, defaultCalendarUrl, tagMerges })
 }

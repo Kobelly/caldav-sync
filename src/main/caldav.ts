@@ -4,6 +4,8 @@ import type {
   CalendarEvent,
   CalendarEventsResult,
   CalendarInfo,
+  CaldavAccount,
+  CaldavAccountCredentials,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
@@ -17,14 +19,17 @@ import {
   isRecurrenceInstance
 } from '../shared/ics-export'
 import {
+  accountById,
+  accountForCalendarUrl,
+  allEnabledCalendarUrls,
   clearEventCache,
   eventCacheFingerprint,
   getCachedCalendar,
   getSettings,
-  hasCredentials
+  hasAnyCredentials
 } from './store'
 import {
-  ensureObjectStoreFingerprint,
+  setObjectStoreFingerprint,
   getCalendarSyncMeta,
   getStoredObject,
   listStoredObjects,
@@ -79,20 +84,38 @@ function formatAuthError(err: unknown): Error {
   return err instanceof Error ? err : new Error(message)
 }
 
-async function createClient(settings: CaldavSettings = getSettings()) {
-  if (!hasCredentials(settings)) {
+type AccountLike = Pick<CaldavAccount, 'serverUrl' | 'username' | 'password'> & {
+  id?: string
+  label?: string
+}
+
+async function createClient(account: AccountLike) {
+  if (!account.serverUrl || !account.username || !account.password) {
     throw new Error('CalDAV credentials are not configured')
   }
 
   return createDAVClient({
-    serverUrl: normalizeServerUrl(settings.serverUrl),
+    serverUrl: normalizeServerUrl(account.serverUrl),
     credentials: {
-      username: settings.username,
-      password: settings.password
+      username: account.username,
+      password: account.password
     },
     authMethod: 'Basic',
     defaultAccountType: 'caldav'
   })
+}
+
+function resolveWriteAccount(calendarUrl?: string): CaldavAccount {
+  const settings = getSettings()
+  const url = calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
+  const account = accountForCalendarUrl(url, settings)
+  if (!account) {
+    throw new Error('No CalDAV account is configured for this calendar')
+  }
+  if (!account.serverUrl || !account.username || !account.password) {
+    throw new Error('CalDAV credentials are not configured')
+  }
+  return account
 }
 
 function calendarDisplayName(calendar: DAVCalendar): string {
@@ -108,17 +131,64 @@ function calendarDisplayName(calendar: DAVCalendar): string {
   }
 }
 
-export async function listCalendars(): Promise<CalendarInfo[]> {
-  try {
-    const client = await createClient()
-    const calendars = await client.fetchCalendars()
+function mapCalendarInfo(
+  calendar: DAVCalendar,
+  account?: Pick<CaldavAccount, 'id' | 'label'>
+): CalendarInfo {
+  return {
+    url: calendar.url,
+    displayName: calendarDisplayName(calendar),
+    description: typeof calendar.description === 'string' ? calendar.description : undefined,
+    color: typeof calendar.calendarColor === 'string' ? calendar.calendarColor : undefined,
+    accountId: account?.id,
+    accountLabel: account?.label
+  }
+}
 
-    return calendars.map((calendar) => ({
-      url: calendar.url,
-      displayName: calendarDisplayName(calendar),
-      description: typeof calendar.description === 'string' ? calendar.description : undefined,
-      color: typeof calendar.calendarColor === 'string' ? calendar.calendarColor : undefined
-    }))
+export async function listCalendars(accountId?: string): Promise<CalendarInfo[]> {
+  const settings = getSettings()
+  try {
+    if (accountId) {
+      const account = accountById(accountId, settings)
+      if (!account) throw new Error('Account not found')
+      const client = await createClient(account)
+      const calendars = await client.fetchCalendars()
+      return calendars.map((c) => mapCalendarInfo(c, account))
+    }
+
+    // All accounts
+    if (settings.accounts.length > 0) {
+      const out: CalendarInfo[] = []
+      for (const account of settings.accounts) {
+        if (!account.serverUrl || !account.username || !account.password) continue
+        try {
+          const client = await createClient(account)
+          const calendars = await client.fetchCalendars()
+          for (const c of calendars) out.push(mapCalendarInfo(c, account))
+        } catch {
+          // Skip accounts that fail to list; others still show
+        }
+      }
+      return out
+    }
+
+    // Legacy single-account fallback
+    if (!hasAnyCredentials(settings)) return []
+    const client = await createClient(settings)
+    const calendars = await client.fetchCalendars()
+    return calendars.map((c) => mapCalendarInfo(c))
+  } catch (err) {
+    throw formatAuthError(err)
+  }
+}
+
+export async function listCalendarsWithCredentials(
+  creds: CaldavAccountCredentials
+): Promise<CalendarInfo[]> {
+  try {
+    const client = await createClient(creds)
+    const calendars = await client.fetchCalendars()
+    return calendars.map((c) => mapCalendarInfo(c))
   } catch (err) {
     throw formatAuthError(err)
   }
@@ -147,8 +217,7 @@ export function viewportSyncWindow(
 }
 
 function enabledCalendarUrls(settings: CaldavSettings = getSettings()): string[] {
-  if (settings.enabledCalendarUrls.length > 0) return settings.enabledCalendarUrls
-  return settings.calendarUrl ? [settings.calendarUrl] : []
+  return allEnabledCalendarUrls(settings)
 }
 
 function latestSyncAt(urls: string[]): number | null {
@@ -172,18 +241,111 @@ function registerTimezones(comp: ICAL.Component): void {
   }
 }
 
+/**
+ * Convert a wall-clock datetime in an IANA timezone to a UTC Date.
+ * Used when ICS has TZID but no embedded VTIMEZONE (ical.js leaves zone as floating).
+ */
+function wallTimeInZoneToDate(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timeZone: string
+): Date | null {
+  try {
+    const wantedAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    })
+    // Find the UTC instant whose representation in `timeZone` equals the wall time.
+    let guess = wantedAsUtc
+    for (let i = 0; i < 5; i++) {
+      const parts = dtf.formatToParts(new Date(guess))
+      const get = (type: Intl.DateTimeFormatPartTypes): number => {
+        const p = parts.find((x) => x.type === type)
+        return p ? parseInt(p.value, 10) : NaN
+      }
+      let h = get('hour')
+      if (h === 24) h = 0
+      const gotAsUtc = Date.UTC(
+        get('year'),
+        get('month') - 1,
+        get('day'),
+        h,
+        get('minute'),
+        get('second')
+      )
+      const err = gotAsUtc - wantedAsUtc
+      if (err === 0) break
+      guess -= err
+    }
+    return new Date(guess)
+  } catch {
+    // Invalid / non-IANA tzid (e.g. Windows "Romance Standard Time")
+    return null
+  }
+}
+
+function unresolvedTzid(value: ICAL.Time): string | null {
+  // ical.js keeps the original TZID on `.timezone` when TimezoneService has no match,
+  // while `.zone` falls back to floating.
+  const named = (value as ICAL.Time & { timezone?: string }).timezone
+  if (typeof named === 'string' && named && named !== 'floating' && named !== 'UTC') {
+    return named
+  }
+  return null
+}
+
 function parseTime(value: ICAL.Time): { iso: string; allDay: boolean } {
   const allDay = value.isDate
+  if (allDay) {
+    return { iso: value.toJSDate().toISOString(), allDay }
+  }
+
+  const zone = value.zone
+  const isFloating =
+    !zone || zone === ICAL.Timezone.localTimezone || zone.tzid === 'floating'
+
+  if (isFloating) {
+    const namedTzid = unresolvedTzid(value)
+    if (namedTzid) {
+      const resolved = wallTimeInZoneToDate(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        namedTzid
+      )
+      if (resolved) {
+        return { iso: resolved.toISOString(), allDay }
+      }
+    }
+    // Pure floating (or unresolvable Windows TZID): keep wall clock as local.
+    // Do NOT convertToZone(UTC) — ical.js only relabels floating→UTC without shifting,
+    // which treats wall time as UTC and shifts display by the local offset (+1h in CET).
+    return { iso: value.toJSDate().toISOString(), allDay }
+  }
+
   let working = value
-  if (!allDay && value.zone && value.zone.tzid && value.zone.tzid !== 'UTC') {
+  if (zone.tzid !== 'UTC') {
     try {
       working = value.convertToZone(ICAL.Timezone.utcTimezone)
     } catch {
       working = value
     }
   }
-  const jsDate = working.toJSDate()
-  return { iso: jsDate.toISOString(), allDay }
+  return { iso: working.toJSDate().toISOString(), allDay }
 }
 
 function parseCategories(vevent: ICAL.Component): string[] {
@@ -522,9 +684,9 @@ export async function getCalendarEvents(
   const end = new Date(rangeEnd)
   const urls = enabledCalendarUrls(settings)
   const fingerprint = eventCacheFingerprint(settings)
-  ensureObjectStoreFingerprint(fingerprint)
+  setObjectStoreFingerprint(fingerprint)
 
-  if (urls.length === 0 || !hasCredentials(settings)) {
+  if (urls.length === 0 || !hasAnyCredentials(settings)) {
     return {
       events: [],
       rangeStart: start.toISOString(),
@@ -673,7 +835,8 @@ type TokenSyncResult = 'unsupported' | 'unchanged' | 'updated'
 async function syncCalendarByToken(
   client: Awaited<ReturnType<typeof createClient>>,
   calendarUrl: string,
-  remote: { ctag?: string; syncToken?: string; reports?: string[] }
+  remote: { ctag?: string; syncToken?: string; reports?: string[] },
+  serverUrl: string
 ): Promise<TokenSyncResult> {
   const meta = getCalendarSyncMeta(calendarUrl)
   // Require an explicit syncCollection report — a bare syncToken (DavMail) is unreliable.
@@ -687,6 +850,7 @@ async function syncCalendarByToken(
   }))
 
   try {
+    const root = normalizeServerUrl(serverUrl)
     const synced = await client.smartCollectionSync({
       collection: {
         url: calendarUrl,
@@ -703,9 +867,9 @@ async function syncCalendarByToken(
       },
       account: {
         accountType: 'caldav',
-        serverUrl: normalizeServerUrl(getSettings().serverUrl),
+        serverUrl: root,
         homeUrl: calendarUrl,
-        rootUrl: normalizeServerUrl(getSettings().serverUrl)
+        rootUrl: root
       },
       detailedResult: true
     })
@@ -822,44 +986,74 @@ export async function syncCalendarEvents(
   const fetchedAt = Date.now()
   const urls = enabledCalendarUrls(settings)
   const fingerprint = eventCacheFingerprint(settings)
-  ensureObjectStoreFingerprint(fingerprint)
+  setObjectStoreFingerprint(fingerprint)
 
-  if (!hasCredentials(settings) || urls.length === 0) {
+  if (!hasAnyCredentials(settings) || urls.length === 0) {
     return { updated: false, fetchedAt, objectCount: 0 }
   }
 
+  const accounts =
+    settings.accounts.length > 0
+      ? settings.accounts
+      : [
+          {
+            id: 'legacy',
+            label: settings.username || 'Account',
+            serverUrl: settings.serverUrl,
+            username: settings.username,
+            password: settings.password,
+            enabledCalendarUrls: urls,
+            calendarUrl: settings.calendarUrl,
+            calendarDisplayName: settings.calendarDisplayName
+          } satisfies CaldavAccount
+        ]
+
   try {
-    const client = await createClient(settings)
-    const calendars = await client.fetchCalendars()
-    const byUrl = new Map(calendars.map((c) => [c.url, c]))
-
     let updated = false
-    for (const url of urls) {
-      const remote = byUrl.get(url) || { url, ctag: undefined, syncToken: undefined, reports: [] }
-      if (!calendarNeedsSync(url, remote, Boolean(options.forceRefresh))) continue
+    for (const account of accounts) {
+      const accountUrls = account.enabledCalendarUrls.filter((u) => urls.includes(u))
+      if (accountUrls.length === 0) continue
+      if (!account.serverUrl || !account.username || !account.password) continue
 
-      const viaToken = await syncCalendarByToken(client, url, {
-        ctag: remote.ctag,
-        syncToken: remote.syncToken,
-        reports: remote.reports
-      })
-      if (viaToken === 'updated') {
-        updated = true
-        continue
-      }
-      if (viaToken === 'unchanged') {
-        continue
-      }
+      const client = await createClient(account)
+      const calendars = await client.fetchCalendars()
+      const byUrl = new Map(calendars.map((c) => [c.url, c]))
 
-      const changed = await syncCalendarWindowed(
-        client,
-        url,
-        { ctag: remote.ctag, syncToken: remote.syncToken },
-        options.rangeStart,
-        options.rangeEnd,
-        Boolean(options.forceRefresh)
-      )
-      if (changed) updated = true
+      for (const url of accountUrls) {
+        const remote = byUrl.get(url) || {
+          url,
+          ctag: undefined,
+          syncToken: undefined,
+          reports: []
+        }
+        if (!calendarNeedsSync(url, remote, Boolean(options.forceRefresh))) continue
+
+        const viaToken = await syncCalendarByToken(
+          client,
+          url,
+          {
+            ctag: remote.ctag,
+            syncToken: remote.syncToken,
+            reports: remote.reports
+          },
+          account.serverUrl
+        )
+        if (viaToken === 'updated') {
+          updated = true
+          continue
+        }
+        if (viaToken === 'unchanged') continue
+
+        const changed = await syncCalendarWindowed(
+          client,
+          url,
+          { ctag: remote.ctag, syncToken: remote.syncToken },
+          options.rangeStart,
+          options.rangeEnd,
+          Boolean(options.forceRefresh)
+        )
+        if (changed) updated = true
+      }
     }
 
     if (updated) {
@@ -885,8 +1079,14 @@ export async function syncCalendarEvents(
   }
 }
 
-export async function testConnection(): Promise<{ ok: true; calendars: CalendarInfo[] }> {
-  const calendars = await listCalendars()
+export async function testConnection(
+  target?: string | CaldavAccountCredentials
+): Promise<{ ok: true; calendars: CalendarInfo[] }> {
+  if (target && typeof target === 'object') {
+    const calendars = await listCalendarsWithCredentials(target)
+    return { ok: true, calendars }
+  }
+  const calendars = await listCalendars(typeof target === 'string' ? target : undefined)
   return { ok: true, calendars }
 }
 
@@ -1139,12 +1339,12 @@ function patchMasterIcs(
 
 export async function createEvent(event: CalendarEvent): Promise<CaldavWriteResult> {
   const settings = getSettings()
-  if (!hasCredentials(settings)) throw new Error('CalDAV credentials are not configured')
-  const calendarUrl = event.calendarUrl || settings.calendarUrl
+  const calendarUrl = event.calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
   if (!calendarUrl) throw new Error('No calendar selected for create')
+  const account = resolveWriteAccount(calendarUrl)
 
   try {
-    const client = await createClient(settings)
+    const client = await createClient(account)
     const filename = sanitizeFilename(event.uid || `new-${Date.now()}`)
     const href = joinCalendarHref(calendarUrl, filename)
     const iCalString = eventToIcs({
@@ -1180,16 +1380,16 @@ export async function updateEvent(
   scope: RecurrenceEditScope = 'all'
 ): Promise<CaldavWriteResult> {
   const settings = getSettings()
-  if (!hasCredentials(settings)) throw new Error('CalDAV credentials are not configured')
-  const calendarUrl = event.calendarUrl || settings.calendarUrl
+  const calendarUrl = event.calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
   if (!calendarUrl) throw new Error('No calendar selected for update')
+  const account = resolveWriteAccount(calendarUrl)
 
   try {
     if (isRecurrenceInstance(event.uid) && scope === 'this') {
       return updateOccurrence(event)
     }
 
-    const client = await createClient(settings)
+    const client = await createClient(account)
 
     if (isRecurrenceInstance(event.uid) || event.href) {
       const href = event.href
@@ -1253,9 +1453,9 @@ export async function updateEvent(
 
 export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWriteResult> {
   const settings = getSettings()
-  if (!hasCredentials(settings)) throw new Error('CalDAV credentials are not configured')
-  const calendarUrl = event.calendarUrl || settings.calendarUrl
+  const calendarUrl = event.calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
   if (!calendarUrl) throw new Error('No calendar selected for update')
+  const account = resolveWriteAccount(calendarUrl)
 
   const recurrenceId = event.recurrenceId || event.start
   const baseUid = baseEventUid(event.uid)
@@ -1266,7 +1466,7 @@ export async function updateOccurrence(event: CalendarEvent): Promise<CaldavWrit
   })
 
   try {
-    const client = await createClient(settings)
+    const client = await createClient(account)
     // Exception objects are typically separate resources
     const filename = sanitizeFilename(`${baseUid}-${formatEventTime(recurrenceId, event.allDay)}-exception`)
     const href = event.href?.includes('exception')
@@ -1329,9 +1529,9 @@ export async function deleteEvent(
   scope: RecurrenceEditScope = 'all'
 ): Promise<void> {
   const settings = getSettings()
-  if (!hasCredentials(settings)) throw new Error('CalDAV credentials are not configured')
-  const calendarUrl = event.calendarUrl || settings.calendarUrl
+  const calendarUrl = event.calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
   if (!calendarUrl) throw new Error('No calendar selected for delete')
+  const account = resolveWriteAccount(calendarUrl)
 
   try {
     if ((isRecurrenceInstance(event.uid) || event.recurrenceId || event.isException) && scope === 'this') {
@@ -1340,7 +1540,7 @@ export async function deleteEvent(
     }
 
     if (!event.href) throw new Error('Missing href for delete')
-    const client = await createClient(settings)
+    const client = await createClient(account)
     const stored = lookupStoredObject(event.href, calendarUrl)
     const objectUrl = stored?.href || absoluteObjectHref(event.href, calendarUrl)
     const deleteOnce = async (etag?: string): Promise<Response> => {
@@ -1376,14 +1576,14 @@ export async function deleteEvent(
 
 export async function deleteOccurrence(event: CalendarEvent): Promise<CaldavWriteResult> {
   const settings = getSettings()
-  if (!hasCredentials(settings)) throw new Error('CalDAV credentials are not configured')
-  const calendarUrl = event.calendarUrl || settings.calendarUrl
+  const calendarUrl = event.calendarUrl || settings.defaultCalendarUrl || settings.calendarUrl
   if (!calendarUrl) throw new Error('No calendar selected for delete')
   if (!event.href) throw new Error('Missing href for occurrence delete')
+  const account = resolveWriteAccount(calendarUrl)
 
   const recurrenceId = event.recurrenceId || event.start
   try {
-    const client = await createClient(settings)
+    const client = await createClient(account)
 
     const applyOnce = async (
       preferNetwork: boolean,

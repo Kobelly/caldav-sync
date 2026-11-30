@@ -3,10 +3,14 @@ import type {
   CalendarEvent,
   CalendarEventsResult,
   CalendarInfo,
+  CaldavAccount,
+  CaldavAccountCredentials,
   CaldavSettings,
   CalendarSyncResult,
   CaldavWriteResult,
   RecurrenceEditScope,
+  TagMerge,
+  TagMergeMember,
   ThemeMode,
   UpdateCheckResult,
   WeekdayIndex
@@ -18,6 +22,11 @@ import {
   DEFAULT_WORK_DAY_START,
   WORK_TIME_STEP_MINUTES
 } from '../shared/types'
+import {
+  accountIdForCalendarUrl,
+  rawTagForEventToggle,
+  resolveTagDisplay
+} from '../shared/tag-merges'
 import { eventToIcs, eventsToIcs, isRecurrenceInstance } from '../shared/ics-export'
 
 const MAX_VISIBLE_EVENTS = 3
@@ -65,17 +74,94 @@ function normalizeEnabledCalendars(raw: unknown, fallbackUrl = ''): string[] {
   return [...new Set(urls)]
 }
 
+function newLocalId(prefix: string): string {
+  try {
+    return `${prefix}-${crypto.randomUUID()}`
+  } catch {
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  }
+}
+
+function defaultAccountLabel(serverUrl: string, username: string): string {
+  try {
+    const host = new URL(serverUrl).host || serverUrl
+    return username ? `${username}@${host}` : host || 'CalDAV account'
+  } catch {
+    return username || serverUrl || 'CalDAV account'
+  }
+}
+
+function normalizeAccountLocal(raw: Partial<CaldavAccount> & { id?: string }): CaldavAccount {
+  const serverUrl = (raw.serverUrl || '').trim()
+  const username = (raw.username || '').trim()
+  const password = raw.password || ''
+  const calendarUrl = (raw.calendarUrl || '').trim()
+  let enabled = normalizeEnabledCalendars(raw.enabledCalendarUrls, calendarUrl)
+  if (calendarUrl && !enabled.includes(calendarUrl)) enabled = [...enabled, calendarUrl]
+  const label = (raw.label || '').trim() || defaultAccountLabel(serverUrl, username)
+  return {
+    id: raw.id && raw.id.trim() ? raw.id.trim() : newLocalId('acc'),
+    label,
+    serverUrl,
+    username,
+    password,
+    enabledCalendarUrls: enabled,
+    calendarUrl,
+    calendarDisplayName: (raw.calendarDisplayName || '').trim()
+  }
+}
+
+function normalizeAccountsLocal(raw: unknown): CaldavAccount[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((a): a is Partial<CaldavAccount> => Boolean(a) && typeof a === 'object')
+    .map((a) => normalizeAccountLocal(a))
+}
+
+function normalizeTagMergesLocal(raw: unknown): TagMerge[] {
+  if (!Array.isArray(raw)) return []
+  const out: TagMerge[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as TagMerge
+    const id = typeof row.id === 'string' && row.id ? row.id : newLocalId('merge')
+    const label = typeof row.label === 'string' ? row.label.trim() : ''
+    const color = typeof row.color === 'string' ? row.color.trim() : ''
+    if (!label || !color) continue
+    const members: TagMergeMember[] = []
+    const seen = new Set<string>()
+    if (Array.isArray(row.members)) {
+      for (const m of row.members) {
+        if (!m || typeof m !== 'object') continue
+        const accountId = typeof m.accountId === 'string' ? m.accountId.trim() : ''
+        const rawTag = typeof m.rawTag === 'string' ? m.rawTag.trim() : ''
+        if (!accountId || !rawTag) continue
+        const key = `${accountId}\0${rawTag}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        members.push({ accountId, rawTag })
+      }
+    }
+    if (members.length === 0) continue
+    out.push({ id, label, color, members })
+  }
+  return out
+}
+
 const defaultSettings = (): CaldavSettings => ({
   serverUrl: '',
   username: '',
   password: '',
   calendarUrl: '',
   calendarDisplayName: '',
+  accounts: [],
+  defaultCalendarUrl: '',
   theme: 'light',
   tagColors: {},
   hiddenTags: [],
   suppressedTags: [],
   tagOrder: [],
+  tagMerges: [],
   enabledCalendarUrls: [],
   workDayStart: DEFAULT_WORK_DAY_START,
   workDayEnd: DEFAULT_WORK_DAY_END,
@@ -117,12 +203,37 @@ function mergeSettings(raw: Partial<CaldavSettings> | null | undefined): CaldavS
   if (workDayEnd <= workDayStart) {
     workDayEnd = Math.min(dayMinutes, workDayStart + WORK_TIME_STEP_MINUTES)
   }
-  const calendarUrl = raw?.calendarUrl || ''
-  let enabledCalendarUrls = normalizeEnabledCalendars(raw?.enabledCalendarUrls, calendarUrl)
+  const accounts = normalizeAccountsLocal(raw?.accounts)
+  const tagMerges = normalizeTagMergesLocal(raw?.tagMerges)
+  const calendarUrl = (raw?.calendarUrl || '').trim()
+  let defaultCalendarUrl = (raw?.defaultCalendarUrl || '').trim() || calendarUrl
+  if (!defaultCalendarUrl) {
+    defaultCalendarUrl =
+      accounts.find((a) => a.calendarUrl)?.calendarUrl ||
+      accounts.flatMap((a) => a.enabledCalendarUrls)[0] ||
+      ''
+  }
+  let enabledCalendarUrls =
+    accounts.length > 0
+      ? [...new Set(accounts.flatMap((a) => a.enabledCalendarUrls))]
+      : normalizeEnabledCalendars(raw?.enabledCalendarUrls, calendarUrl)
   if (enabledCalendarUrls.length === 0 && calendarUrl) enabledCalendarUrls = [calendarUrl]
+  const primary =
+    accounts.find((a) => a.enabledCalendarUrls.includes(defaultCalendarUrl)) ||
+    accounts.find((a) => a.calendarUrl) ||
+    accounts[0]
   return {
     ...defaultSettings(),
     ...raw,
+    accounts,
+    defaultCalendarUrl,
+    tagMerges,
+    serverUrl: primary?.serverUrl || raw?.serverUrl || '',
+    username: primary?.username || raw?.username || '',
+    password: primary?.password || raw?.password || '',
+    calendarUrl: defaultCalendarUrl || primary?.calendarUrl || calendarUrl,
+    calendarDisplayName:
+      primary?.calendarDisplayName || raw?.calendarDisplayName || '',
     tagColors: { ...(raw?.tagColors || {}) },
     hiddenTags: Array.isArray(raw?.hiddenTags) ? raw.hiddenTags : [],
     suppressedTags: Array.isArray(raw?.suppressedTags) ? raw.suppressedTags : [],
@@ -156,6 +267,12 @@ function api() {
       const next = mergeSettings({
         ...current,
         ...partial,
+        accounts: partial.accounts !== undefined ? partial.accounts : current.accounts,
+        defaultCalendarUrl:
+          partial.defaultCalendarUrl !== undefined
+            ? partial.defaultCalendarUrl
+            : current.defaultCalendarUrl,
+        tagMerges: partial.tagMerges !== undefined ? partial.tagMerges : current.tagMerges,
         tagColors: partial.tagColors !== undefined ? { ...partial.tagColors } : current.tagColors,
         hiddenTags: partial.hiddenTags !== undefined ? partial.hiddenTags : current.hiddenTags,
         suppressedTags:
@@ -172,10 +289,45 @@ function api() {
       localStorage.setItem(BROWSER_STORE_KEY, JSON.stringify(next))
       return next
     },
-    async listCalendars(): Promise<CalendarInfo[]> {
+    async saveAccount(
+      account: Partial<CaldavAccount> & { id?: string }
+    ): Promise<CaldavSettings> {
+      const current = await this.getSettings()
+      const normalized = normalizeAccountLocal(account)
+      const idx = current.accounts.findIndex((a) => a.id === normalized.id)
+      const accounts =
+        idx >= 0
+          ? current.accounts.map((a, i) => (i === idx ? normalized : a))
+          : [...current.accounts, normalized]
+      let defaultCalendarUrl = current.defaultCalendarUrl
+      if (!defaultCalendarUrl) {
+        defaultCalendarUrl = normalized.calendarUrl || normalized.enabledCalendarUrls[0] || ''
+      }
+      return this.saveSettings({ accounts, defaultCalendarUrl })
+    },
+    async removeAccount(accountId: string): Promise<CaldavSettings> {
+      const current = await this.getSettings()
+      const removed = current.accounts.find((a) => a.id === accountId)
+      const accounts = current.accounts.filter((a) => a.id !== accountId)
+      let defaultCalendarUrl = current.defaultCalendarUrl
+      if (removed && removed.enabledCalendarUrls.includes(defaultCalendarUrl)) {
+        defaultCalendarUrl =
+          accounts.flatMap((a) => a.enabledCalendarUrls)[0] || accounts[0]?.calendarUrl || ''
+      }
+      const tagMerges = current.tagMerges
+        .map((m) => ({
+          ...m,
+          members: m.members.filter((mem) => mem.accountId !== accountId)
+        }))
+        .filter((m) => m.members.length > 0)
+      return this.saveSettings({ accounts, defaultCalendarUrl, tagMerges })
+    },
+    async listCalendars(_accountId?: string): Promise<CalendarInfo[]> {
       throw new Error('CalDAV needs the Electron app — browser mode is UI-only.')
     },
-    async testConnection(): Promise<{ ok: true; calendars: CalendarInfo[] }> {
+    async testConnection(
+      _target?: string | CaldavAccountCredentials
+    ): Promise<{ ok: true; calendars: CalendarInfo[] }> {
       throw new Error('CalDAV needs the Electron app — browser mode is UI-only.')
     },
     async getCalendarEvents(rangeStart: string, rangeEnd: string): Promise<CalendarEventsResult> {
@@ -331,6 +483,10 @@ let viewMode: ViewMode = 'month'
 let events: CalendarEvent[] = []
 let knownCalendars: CalendarInfo[] = []
 let settings: CaldavSettings | null = null
+/** Enabled calendar URLs while editing an account in Settings. */
+let draftEnabledCalendarUrls: string[] = []
+/** Merge id being edited in the tag-merge editor (null = new). */
+let editingMergeId: string | null = null
 let activeDrag: ActiveDrag | null = null
 /** Remembered day/week scroll — DOM wipes zero scrollTop, so we keep our own copy. */
 let rangeScrollTop = 0
@@ -916,9 +1072,6 @@ async function runUpdateCheck(opts?: { manual?: boolean }): Promise<void> {
 }
 
 function fillSettingsForm(data: CaldavSettings): void {
-  ;(document.getElementById('serverUrl') as HTMLInputElement).value = data.serverUrl
-  ;(document.getElementById('username') as HTMLInputElement).value = data.username
-  ;(document.getElementById('password') as HTMLInputElement).value = data.password
   ;(document.getElementById('autoCheckUpdates') as HTMLInputElement).checked =
     data.autoCheckUpdates !== false
   ;(document.getElementById('autoDownloadUpdates') as HTMLInputElement).checked = Boolean(
@@ -930,14 +1083,11 @@ function fillSettingsForm(data: CaldavSettings): void {
   applyTheme(data.theme || 'light')
   populateWorkHourSelects(data)
   populateWorkDays(data)
-  populateCalendarSelect(
-    data.calendarUrl
-      ? knownCalendars.length
-        ? knownCalendars
-        : [{ url: data.calendarUrl, displayName: data.calendarDisplayName || data.calendarUrl }]
-      : knownCalendars,
-    data.calendarUrl
-  )
+  closeAccountEditor()
+  renderAccountList()
+  populateDefaultCalendarSelect()
+  resetTagMergeEditor()
+  renderTagMergeList()
   renderSidebarCalendars()
   renderSettingsTags()
   void refreshUpdateSettingsUi()
@@ -961,71 +1111,188 @@ function populateCalendarSelect(calendars: CalendarInfo[], selectedUrl = ''): vo
   }
 }
 
+function allEnabledUrls(): string[] {
+  const fromAccounts = (settings?.accounts || []).flatMap((a) => a.enabledCalendarUrls)
+  if (fromAccounts.length > 0) return [...new Set(fromAccounts)]
+  if (settings?.enabledCalendarUrls?.length) return [...settings.enabledCalendarUrls]
+  if (settings?.calendarUrl) return [settings.calendarUrl]
+  return []
+}
+
+function accountForUrl(url: string | undefined): CaldavAccount | null {
+  if (!url || !settings?.accounts?.length) return null
+  return (
+    settings.accounts.find((a) => a.enabledCalendarUrls.includes(url)) ||
+    settings.accounts.find((a) => a.calendarUrl === url) ||
+    null
+  )
+}
+
+/** Raw CATEGORIES values discovered per account from loaded events. */
+function discoveredRawTagsByAccount(): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>()
+  for (const acc of settings?.accounts || []) {
+    map.set(acc.id, new Set())
+  }
+  for (const ev of events) {
+    const accountId = accountIdForCalendarUrl(ev.calendarUrl, settings?.accounts || [])
+    if (!accountId) continue
+    let set = map.get(accountId)
+    if (!set) {
+      set = new Set()
+      map.set(accountId, set)
+    }
+    for (const tag of ev.categories || []) {
+      const name = tag.trim()
+      if (name) set.add(name)
+    }
+  }
+  return map
+}
+
 function enabledCalendarSet(): Set<string> {
-  const urls = settings?.enabledCalendarUrls?.length
-    ? settings.enabledCalendarUrls
-    : settings?.calendarUrl
-      ? [settings.calendarUrl]
-      : []
-  return new Set(urls)
+  return new Set(allEnabledUrls())
+}
+
+function defaultCalendarUrl(): string {
+  return settings?.defaultCalendarUrl || settings?.calendarUrl || ''
 }
 
 function renderSidebarCalendars(): void {
   calList.innerHTML = ''
-  const list =
-    knownCalendars.length > 0
-      ? knownCalendars
-      : settings?.calendarUrl
-        ? [{ url: settings.calendarUrl, displayName: settings.calendarDisplayName || 'Calendar' }]
-        : []
 
-  if (list.length === 0) return
+  type Group = { id: string; label: string; calendars: CalendarInfo[] }
+  const groups: Group[] = []
+
+  if (knownCalendars.length > 0) {
+    const byAccount = new Map<string, Group>()
+    for (const cal of knownCalendars) {
+      const id = cal.accountId || accountForUrl(cal.url)?.id || '_unknown'
+      const label =
+        cal.accountLabel || accountForUrl(cal.url)?.label || 'Calendars'
+      let group = byAccount.get(id)
+      if (!group) {
+        group = { id, label, calendars: [] }
+        byAccount.set(id, group)
+        groups.push(group)
+      }
+      group.calendars.push(cal)
+    }
+  } else if ((settings?.accounts || []).length > 0) {
+    for (const acc of settings!.accounts) {
+      const urls = [
+        ...new Set([
+          ...acc.enabledCalendarUrls,
+          ...(acc.calendarUrl ? [acc.calendarUrl] : [])
+        ])
+      ]
+      if (urls.length === 0) continue
+      groups.push({
+        id: acc.id,
+        label: acc.label,
+        calendars: urls.map((url) => ({
+          url,
+          displayName:
+            url === acc.calendarUrl && acc.calendarDisplayName
+              ? acc.calendarDisplayName
+              : url,
+          accountId: acc.id,
+          accountLabel: acc.label
+        }))
+      })
+    }
+  } else if (settings?.calendarUrl) {
+    groups.push({
+      id: '_legacy',
+      label: 'Calendars',
+      calendars: [
+        {
+          url: settings.calendarUrl,
+          displayName: settings.calendarDisplayName || 'Calendar'
+        }
+      ]
+    })
+  }
+
+  if (groups.length === 0) return
 
   const enabled = enabledCalendarSet()
+  const activeUrl = defaultCalendarUrl()
+  const showGroupLabels = groups.length > 1 || (settings?.accounts || []).length > 1
+  let colorIdx = 0
 
-  list.forEach((cal, index) => {
-    const row = document.createElement('div')
-    row.className = 'cal-item'
-    const isOn = enabled.has(cal.url)
-    if (cal.url === settings?.calendarUrl) row.classList.add('active')
-    if (!isOn) row.classList.add('dimmed')
+  for (const group of groups) {
+    const host = document.createElement('div')
+    host.className = 'cal-account-group'
+    if (showGroupLabels) {
+      const labelEl = document.createElement('div')
+      labelEl.className = 'cal-account-label'
+      labelEl.textContent = group.label
+      host.appendChild(labelEl)
+    }
 
-    const check = document.createElement('input')
-    check.type = 'checkbox'
-    check.checked = isOn
-    check.title = `Show ${cal.displayName}`
-    check.addEventListener('click', (e) => e.stopPropagation())
-    check.addEventListener('change', () => {
-      void toggleCalendarVisibility(cal, check.checked)
-    })
+    for (const cal of group.calendars) {
+      const row = document.createElement('div')
+      row.className = 'cal-item'
+      const isOn = enabled.has(cal.url)
+      if (cal.url === activeUrl) row.classList.add('active')
+      if (!isOn) row.classList.add('dimmed')
 
-    const dot = document.createElement('span')
-    dot.className = 'cal-dot'
-    dot.style.background = cal.color || CAL_COLORS[index % CAL_COLORS.length]
+      const check = document.createElement('input')
+      check.type = 'checkbox'
+      check.checked = isOn
+      check.title = `Show ${cal.displayName}`
+      check.addEventListener('click', (e) => e.stopPropagation())
+      check.addEventListener('change', () => {
+        void toggleCalendarVisibility(cal, check.checked)
+      })
 
-    const name = document.createElement('span')
-    name.textContent = cal.displayName
+      const dot = document.createElement('span')
+      dot.className = 'cal-dot'
+      dot.style.background = cal.color || CAL_COLORS[colorIdx % CAL_COLORS.length]
+      colorIdx += 1
 
-    row.append(check, dot, name)
-    row.addEventListener('click', () => {
-      void selectCalendar(cal)
-    })
-    calList.appendChild(row)
-  })
+      const name = document.createElement('span')
+      name.textContent = cal.displayName
+
+      row.append(check, dot, name)
+      row.addEventListener('click', () => {
+        void selectCalendar(cal)
+      })
+      host.appendChild(row)
+    }
+    calList.appendChild(host)
+  }
 }
 
 async function toggleCalendarVisibility(cal: CalendarInfo, visible: boolean): Promise<void> {
-  const current = new Set(enabledCalendarSet())
-  if (visible) current.add(cal.url)
-  else current.delete(cal.url)
-  const enabledCalendarUrls = [...current]
-  const patch: Partial<CaldavSettings> = { enabledCalendarUrls }
-  if (visible && !settings?.calendarUrl) {
-    patch.calendarUrl = cal.url
-    patch.calendarDisplayName = cal.displayName
+  const account =
+    (cal.accountId
+      ? (settings?.accounts || []).find((a) => a.id === cal.accountId)
+      : null) || accountForUrl(cal.url)
+
+  if (account) {
+    const enabled = new Set(account.enabledCalendarUrls)
+    if (visible) enabled.add(cal.url)
+    else enabled.delete(cal.url)
+    settings = await api().saveAccount({
+      ...account,
+      enabledCalendarUrls: [...enabled]
+    })
+  } else {
+    const current = new Set(enabledCalendarSet())
+    if (visible) current.add(cal.url)
+    else current.delete(cal.url)
+    const patch: Partial<CaldavSettings> = { enabledCalendarUrls: [...current] }
+    if (visible && !defaultCalendarUrl()) {
+      patch.defaultCalendarUrl = cal.url
+      patch.calendarUrl = cal.url
+      patch.calendarDisplayName = cal.displayName
+    }
+    settings = await api().saveSettings(patch)
   }
-  settings = await api().saveSettings(patch)
-  populateCalendarSelect(knownCalendars.length ? knownCalendars : [cal], settings.calendarUrl)
+
+  populateDefaultCalendarSelect()
   renderSidebarCalendars()
   calendarLoaded = false
   lastSyncedAt = 0
@@ -1033,18 +1300,462 @@ async function toggleCalendarVisibility(cal: CalendarInfo, visible: boolean): Pr
 }
 
 async function selectCalendar(cal: CalendarInfo): Promise<void> {
-  const enabled = enabledCalendarSet()
-  if (!enabled.has(cal.url)) enabled.add(cal.url)
+  const account =
+    (cal.accountId
+      ? (settings?.accounts || []).find((a) => a.id === cal.accountId)
+      : null) || accountForUrl(cal.url)
+
+  if (account && !account.enabledCalendarUrls.includes(cal.url)) {
+    settings = await api().saveAccount({
+      ...account,
+      enabledCalendarUrls: [...account.enabledCalendarUrls, cal.url]
+    })
+  }
+
   settings = await api().saveSettings({
+    defaultCalendarUrl: cal.url,
     calendarUrl: cal.url,
-    calendarDisplayName: cal.displayName,
-    enabledCalendarUrls: [...enabled]
+    calendarDisplayName: cal.displayName
   })
-  populateCalendarSelect(knownCalendars.length ? knownCalendars : [cal], cal.url)
+  populateDefaultCalendarSelect()
   renderSidebarCalendars()
   calendarLoaded = false
   lastSyncedAt = 0
   await loadEvents(true)
+}
+
+function renderAccountCalendarList(calendars: CalendarInfo[]): void {
+  const host = document.getElementById('account-calendar-list') as HTMLDivElement | null
+  if (!host) return
+  host.innerHTML = ''
+  if (calendars.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cal-list-empty'
+    empty.textContent = 'Test connection to list calendars'
+    host.appendChild(empty)
+    return
+  }
+  for (const cal of calendars) {
+    const row = document.createElement('label')
+    row.className = 'account-cal-row'
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.checked = draftEnabledCalendarUrls.includes(cal.url)
+    check.addEventListener('change', () => {
+      const set = new Set(draftEnabledCalendarUrls)
+      if (check.checked) set.add(cal.url)
+      else set.delete(cal.url)
+      draftEnabledCalendarUrls = [...set]
+    })
+    const name = document.createElement('span')
+    name.textContent = cal.displayName || cal.url
+    row.append(check, name)
+    host.appendChild(row)
+  }
+}
+
+function populateDefaultCalendarSelect(): void {
+  const sel = document.getElementById('default-calendar-url') as HTMLSelectElement | null
+  if (!sel) return
+  const current = defaultCalendarUrl()
+  sel.innerHTML = ''
+  const none = document.createElement('option')
+  none.value = ''
+  none.textContent = 'None'
+  sel.appendChild(none)
+
+  const seen = new Set<string>()
+  const add = (url: string, label: string) => {
+    if (!url || seen.has(url)) return
+    seen.add(url)
+    const opt = document.createElement('option')
+    opt.value = url
+    opt.textContent = label
+    if (url === current) opt.selected = true
+    sel.appendChild(opt)
+  }
+
+  for (const cal of knownCalendars) {
+    const prefix = cal.accountLabel ? `${cal.accountLabel}: ` : ''
+    add(cal.url, `${prefix}${cal.displayName}`)
+  }
+  for (const acc of settings?.accounts || []) {
+    for (const url of acc.enabledCalendarUrls) {
+      add(url, `${acc.label}: ${url}`)
+    }
+    if (acc.calendarUrl) {
+      add(
+        acc.calendarUrl,
+        `${acc.label}: ${acc.calendarDisplayName || acc.calendarUrl}`
+      )
+    }
+  }
+}
+
+function renderAccountList(): void {
+  const host = document.getElementById('account-list') as HTMLDivElement | null
+  if (!host) return
+  host.innerHTML = ''
+  const accounts = settings?.accounts || []
+  if (accounts.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cal-list-empty'
+    empty.textContent = 'No accounts yet'
+    host.appendChild(empty)
+    return
+  }
+
+  for (const acc of accounts) {
+    const row = document.createElement('div')
+    row.className = 'account-item'
+
+    const info = document.createElement('div')
+    info.className = 'account-item-info'
+    const title = document.createElement('strong')
+    title.textContent = acc.label
+    const meta = document.createElement('small')
+    meta.textContent = acc.username
+      ? `${acc.username} · ${acc.enabledCalendarUrls.length} calendar(s)`
+      : `${acc.enabledCalendarUrls.length} calendar(s)`
+    info.append(title, meta)
+
+    const actions = document.createElement('div')
+    actions.className = 'account-item-actions'
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'text-btn'
+    editBtn.textContent = 'Edit'
+    editBtn.addEventListener('click', () => openAccountEditor(acc))
+    const removeBtn = document.createElement('button')
+    removeBtn.type = 'button'
+    removeBtn.className = 'text-btn'
+    removeBtn.textContent = 'Remove'
+    removeBtn.addEventListener('click', () => void onRemoveAccount(acc.id))
+    actions.append(editBtn, removeBtn)
+
+    row.append(info, actions)
+    host.appendChild(row)
+  }
+}
+
+function openAccountEditor(account: CaldavAccount | null): void {
+  const editor = document.getElementById('account-editor') as HTMLElement | null
+  if (!editor) return
+  editor.classList.remove('hidden')
+  draftEnabledCalendarUrls = account ? [...account.enabledCalendarUrls] : []
+  ;(document.getElementById('account-editor-title') as HTMLElement).textContent = account
+    ? 'Edit account'
+    : 'Add account'
+  ;(document.getElementById('account-edit-id') as HTMLInputElement).value = account?.id || ''
+  ;(document.getElementById('account-label') as HTMLInputElement).value = account?.label || ''
+  ;(document.getElementById('serverUrl') as HTMLInputElement).value = account?.serverUrl || ''
+  ;(document.getElementById('username') as HTMLInputElement).value = account?.username || ''
+  ;(document.getElementById('password') as HTMLInputElement).value = account?.password || ''
+
+  const listed = account
+    ? knownCalendars.filter((c) => c.accountId === account.id)
+    : []
+  renderAccountCalendarList(listed)
+  populateCalendarSelect(listed, account?.calendarUrl || '')
+}
+
+function closeAccountEditor(): void {
+  const editor = document.getElementById('account-editor') as HTMLElement | null
+  if (!editor) return
+  editor.classList.add('hidden')
+  draftEnabledCalendarUrls = []
+  ;(document.getElementById('account-edit-id') as HTMLInputElement).value = ''
+  ;(document.getElementById('account-label') as HTMLInputElement).value = ''
+  ;(document.getElementById('serverUrl') as HTMLInputElement).value = ''
+  ;(document.getElementById('username') as HTMLInputElement).value = ''
+  ;(document.getElementById('password') as HTMLInputElement).value = ''
+  renderAccountCalendarList([])
+  populateCalendarSelect([], '')
+}
+
+async function onRemoveAccount(accountId: string): Promise<void> {
+  try {
+    settings = await api().removeAccount(accountId)
+    const editId = (document.getElementById('account-edit-id') as HTMLInputElement).value
+    if (editId === accountId) closeAccountEditor()
+    renderAccountList()
+    populateDefaultCalendarSelect()
+    renderTagMergeList()
+    try {
+      knownCalendars = await api().listCalendars()
+    } catch {
+      knownCalendars = knownCalendars.filter((c) => c.accountId !== accountId)
+    }
+    renderSidebarCalendars()
+    calendarLoaded = false
+    lastSyncedAt = 0
+    await loadEvents(true)
+    setStatus('Account removed')
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function onSaveAccount(): Promise<void> {
+  const id = (document.getElementById('account-edit-id') as HTMLInputElement).value.trim()
+  const label = (document.getElementById('account-label') as HTMLInputElement).value.trim()
+  const serverUrl = (document.getElementById('serverUrl') as HTMLInputElement).value.trim()
+  const username = (document.getElementById('username') as HTMLInputElement).value.trim()
+  const password = (document.getElementById('password') as HTMLInputElement).value
+  const calendarUrl = calendarSelect.value
+  const selected = calendarSelect.selectedOptions[0]
+  const calendarDisplayName =
+    calendarUrl && selected?.textContent ? selected.textContent : ''
+
+  if (!serverUrl || !username || !password) {
+    setError('Fill in server URL, username, and password.')
+    return
+  }
+
+  let enabled = [...draftEnabledCalendarUrls]
+  if (calendarUrl && !enabled.includes(calendarUrl)) enabled = [...enabled, calendarUrl]
+
+  try {
+    settings = await api().saveAccount({
+      id: id || undefined,
+      label,
+      serverUrl,
+      username,
+      password,
+      enabledCalendarUrls: enabled,
+      calendarUrl,
+      calendarDisplayName
+    })
+    closeAccountEditor()
+    renderAccountList()
+    populateDefaultCalendarSelect()
+    try {
+      knownCalendars = await api().listCalendars()
+    } catch {
+      // keep existing list
+    }
+    renderSidebarCalendars()
+    setError(null)
+    setStatus('Account saved')
+    calendarLoaded = false
+    lastSyncedAt = 0
+    await loadEvents(true)
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
+}
+
+function resetTagMergeEditor(): void {
+  editingMergeId = null
+  ;(document.getElementById('tag-merge-label') as HTMLInputElement).value = ''
+  ;(document.getElementById('tag-merge-color') as HTMLInputElement).value = CAL_COLORS[0]
+  const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
+  if (host) host.innerHTML = ''
+}
+
+function renderTagMergeList(): void {
+  const host = document.getElementById('tag-merge-list') as HTMLDivElement | null
+  if (!host) return
+  host.innerHTML = ''
+  const merges = settings?.tagMerges || []
+  if (merges.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cal-list-empty'
+    empty.textContent = 'No merges yet'
+    host.appendChild(empty)
+    return
+  }
+
+  const accountsById = new Map((settings?.accounts || []).map((a) => [a.id, a]))
+  for (const merge of merges) {
+    const row = document.createElement('div')
+    row.className = 'tag-merge-item'
+
+    const swatch = document.createElement('span')
+    swatch.className = 'tag-merge-swatch'
+    swatch.style.background = merge.color
+
+    const info = document.createElement('div')
+    info.className = 'tag-merge-info'
+    const title = document.createElement('strong')
+    title.textContent = merge.label
+    const meta = document.createElement('small')
+    meta.textContent = merge.members
+      .map((m) => {
+        const acc = accountsById.get(m.accountId)
+        return `${acc?.label || m.accountId}: ${m.rawTag}`
+      })
+      .join(' · ')
+    info.append(title, meta)
+
+    const actions = document.createElement('div')
+    actions.className = 'tag-merge-actions'
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'text-btn'
+    editBtn.textContent = 'Edit'
+    editBtn.addEventListener('click', () => openTagMergeEditor(merge))
+    const unmergeBtn = document.createElement('button')
+    unmergeBtn.type = 'button'
+    unmergeBtn.className = 'text-btn'
+    unmergeBtn.textContent = 'Unmerge'
+    unmergeBtn.addEventListener('click', () => void onUnmergeTag(merge.id))
+    actions.append(editBtn, unmergeBtn)
+
+    row.append(swatch, info, actions)
+    host.appendChild(row)
+  }
+}
+
+function openTagMergeEditor(merge: TagMerge): void {
+  editingMergeId = merge.id
+  ;(document.getElementById('tag-merge-label') as HTMLInputElement).value = merge.label
+  ;(document.getElementById('tag-merge-color') as HTMLInputElement).value =
+    normalizeHexColor(merge.color) || CAL_COLORS[0]
+  const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
+  if (!host) return
+  host.innerHTML = ''
+  for (const member of merge.members) {
+    appendTagMergeMemberRow(member)
+  }
+}
+
+function appendTagMergeMemberRow(member?: TagMergeMember): void {
+  const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
+  if (!host) return
+  const accounts = settings?.accounts || []
+  const byAccount = discoveredRawTagsByAccount()
+
+  const row = document.createElement('div')
+  row.className = 'tag-merge-member-row'
+
+  const accountSelect = document.createElement('select')
+  accountSelect.className = 'tag-merge-account'
+  accountSelect.setAttribute('aria-label', 'Account')
+  const blankAcc = document.createElement('option')
+  blankAcc.value = ''
+  blankAcc.textContent = 'Account…'
+  accountSelect.appendChild(blankAcc)
+  for (const acc of accounts) {
+    const opt = document.createElement('option')
+    opt.value = acc.id
+    opt.textContent = acc.label
+    if (member?.accountId === acc.id) opt.selected = true
+    accountSelect.appendChild(opt)
+  }
+
+  const tagSelect = document.createElement('select')
+  tagSelect.className = 'tag-merge-raw-tag'
+  tagSelect.setAttribute('aria-label', 'Raw tag')
+
+  const fillTags = () => {
+    const accountId = accountSelect.value
+    const tags = accountId ? [...(byAccount.get(accountId) || [])].sort() : []
+    const selected = tagSelect.value || member?.rawTag || ''
+    tagSelect.innerHTML = ''
+    const blank = document.createElement('option')
+    blank.value = ''
+    blank.textContent = tags.length ? 'Tag…' : 'No tags discovered'
+    tagSelect.appendChild(blank)
+    for (const tag of tags) {
+      const opt = document.createElement('option')
+      opt.value = tag
+      opt.textContent = tag
+      if (tag === selected) opt.selected = true
+      tagSelect.appendChild(opt)
+    }
+    if (selected && !tags.includes(selected)) {
+      const opt = document.createElement('option')
+      opt.value = selected
+      opt.textContent = selected
+      opt.selected = true
+      tagSelect.appendChild(opt)
+    }
+  }
+  fillTags()
+  accountSelect.addEventListener('change', () => fillTags())
+
+  const removeBtn = document.createElement('button')
+  removeBtn.type = 'button'
+  removeBtn.className = 'text-btn'
+  removeBtn.textContent = 'Remove'
+  removeBtn.addEventListener('click', () => row.remove())
+
+  row.append(accountSelect, tagSelect, removeBtn)
+  host.appendChild(row)
+}
+
+function readTagMergeMembersFromEditor(): TagMergeMember[] {
+  const host = document.getElementById('tag-merge-members') as HTMLDivElement | null
+  if (!host) return []
+  const members: TagMergeMember[] = []
+  const seen = new Set<string>()
+  for (const row of host.querySelectorAll('.tag-merge-member-row')) {
+    const accountId = (row.querySelector('.tag-merge-account') as HTMLSelectElement | null)
+      ?.value
+      .trim()
+    const rawTag = (row.querySelector('.tag-merge-raw-tag') as HTMLSelectElement | null)
+      ?.value
+      .trim()
+    if (!accountId || !rawTag) continue
+    const key = `${accountId}\0${rawTag}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    members.push({ accountId, rawTag })
+  }
+  return members
+}
+
+async function onSaveTagMerge(): Promise<void> {
+  const label = (document.getElementById('tag-merge-label') as HTMLInputElement).value.trim()
+  const colorRaw = (document.getElementById('tag-merge-color') as HTMLInputElement).value
+  const color = normalizeHexColor(colorRaw) || colorRaw
+  const members = readTagMergeMembersFromEditor()
+  if (!label || !color) {
+    setError('Merge needs a display name and color.')
+    return
+  }
+  if (members.length === 0) {
+    setError('Add at least one account tag to the merge.')
+    return
+  }
+  const id = editingMergeId || newLocalId('merge')
+  const nextMerge: TagMerge = { id, label, color, members }
+  const others = (settings?.tagMerges || []).filter((m) => m.id !== id)
+  try {
+    settings = await api().saveSettings({ tagMerges: [...others, nextMerge] })
+    resetTagMergeEditor()
+    renderTagMergeList()
+    renderSidebarTags()
+    renderSettingsTags()
+    renderCalendar()
+    setError(null)
+    setStatus('Tag merge saved')
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function onUnmergeTag(mergeId: string): Promise<void> {
+  const tagMerges = (settings?.tagMerges || []).filter((m) => m.id !== mergeId)
+  const mergeKey = `merge:${mergeId}`
+  const strip = (list: string[]) => list.filter((t) => t !== mergeKey)
+  try {
+    settings = await api().saveSettings({
+      tagMerges,
+      tagOrder: strip(settings?.tagOrder || []),
+      hiddenTags: strip(settings?.hiddenTags || []),
+      suppressedTags: strip(settings?.suppressedTags || [])
+    })
+    if (editingMergeId === mergeId) resetTagMergeEditor()
+    renderTagMergeList()
+    renderSidebarTags()
+    renderSettingsTags()
+    renderCalendar()
+    setStatus('Tag unmerged')
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err))
+  }
 }
 
 function dayKey(date: Date): string {
@@ -1082,13 +1793,20 @@ function matchesSearch(ev: CalendarEvent): boolean {
 
 function eventIsVisible(ev: CalendarEvent): boolean {
   if (!matchesSearch(ev)) return false
-  if (ev.calendarUrl && settings?.enabledCalendarUrls?.length) {
-    if (!enabledCalendarSet().has(ev.calendarUrl)) return false
+  const enabled = enabledCalendarSet()
+  if (ev.calendarUrl && enabled.size > 0) {
+    if (!enabled.has(ev.calendarUrl)) return false
   }
   const cats = ev.categories || []
   if (cats.length === 0) return true
+  if (!settings) return true
   const hidden = hiddenTagSet()
-  return cats.some((tag) => !hidden.has(tag))
+  return cats.some((raw) => {
+    const name = raw.trim()
+    if (!name) return false
+    const disp = resolveTagDisplay(name, ev, settings!)
+    return !hidden.has(disp.key)
+  })
 }
 
 function eventsForDay(day: Date): CalendarEvent[] {
@@ -1124,8 +1842,20 @@ function hexToRgba(hex: string, alpha: number): string {
 }
 
 function colorForTag(tag: string): string {
+  if (tag.startsWith('merge:') && settings?.tagMerges?.length) {
+    const merge = settings.tagMerges.find((m) => m.id === tag.slice('merge:'.length))
+    if (merge?.color) return merge.color
+  }
   const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
   return colors[tag] || DEFAULT_TAG_COLORS[tag] || CAL_COLORS[0]
+}
+
+function tagDisplayLabel(key: string): string {
+  if (key.startsWith('merge:') && settings?.tagMerges?.length) {
+    const merge = settings.tagMerges.find((m) => m.id === key.slice('merge:'.length))
+    if (merge?.label) return merge.label
+  }
+  return key
 }
 
 function tagPriorityIndex(tag: string): number {
@@ -1134,16 +1864,24 @@ function tagPriorityIndex(tag: string): number {
   return idx === -1 ? 10_000 : idx
 }
 
-/** Visual tags for an event (color/dots), highest priority first. */
+/** Visual tag keys for an event (merge:id or raw), highest priority first. */
 function orderedTagsForEvent(ev: CalendarEvent): string[] {
+  if (!settings) {
+    return [...(ev.categories || [])].map((t) => t.trim()).filter(Boolean)
+  }
   const hidden = hiddenTagSet()
   const suppressed = suppressedTagSet()
-  const cats = (ev.categories || []).filter(
-    (tag) => !hidden.has(tag) && !suppressed.has(tag)
-  )
-  return [...cats].sort((a, b) => {
+  const keys = new Set<string>()
+  for (const raw of ev.categories || []) {
+    const name = raw.trim()
+    if (!name) continue
+    const disp = resolveTagDisplay(name, ev, settings)
+    if (hidden.has(disp.key) || suppressed.has(disp.key)) continue
+    keys.add(disp.key)
+  }
+  return [...keys].sort((a, b) => {
     const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
-    return diff !== 0 ? diff : a.localeCompare(b)
+    return diff !== 0 ? diff : tagDisplayLabel(a).localeCompare(tagDisplayLabel(b))
   })
 }
 
@@ -1166,13 +1904,18 @@ function applyEventTagAccent(host: HTMLElement, ev: CalendarEvent): void {
   }
 }
 
-/** Tags present on currently loaded events (visible range). */
+/** Display keys (merge:id or raw) present on currently loaded events. */
 function discoveredTagsFromEvents(): string[] {
   const names = new Set<string>()
   for (const ev of events) {
     for (const tag of ev.categories || []) {
       const name = tag.trim()
-      if (name) names.add(name)
+      if (!name) continue
+      if (settings) {
+        names.add(resolveTagDisplay(name, ev, settings).key)
+      } else {
+        names.add(name)
+      }
     }
   }
   return [...names]
@@ -1180,11 +1923,14 @@ function discoveredTagsFromEvents(): string[] {
 
 /**
  * All tags we should remember in the UI: current events plus anything the user
- * already configured (colors / hide / suppress / order). Range sync must not
+ * already configured (colors / hide / suppress / order / merges). Range sync must not
  * make prefs look "reset" when a tag is only off-screen.
  */
 function rememberedTags(): string[] {
   const names = new Set<string>(discoveredTagsFromEvents())
+  for (const merge of settings?.tagMerges || []) {
+    names.add(`merge:${merge.id}`)
+  }
   for (const tag of settings?.tagOrder || []) {
     const name = tag.trim()
     if (name) names.add(name)
@@ -1203,7 +1949,7 @@ function rememberedTags(): string[] {
   }
   return [...names].sort((a, b) => {
     const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
-    return diff !== 0 ? diff : a.localeCompare(b)
+    return diff !== 0 ? diff : tagDisplayLabel(a).localeCompare(tagDisplayLabel(b))
   })
 }
 
@@ -1252,9 +1998,9 @@ function renderSidebarTags(): void {
   }
 
   const hidden = hiddenTagSet()
-  const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
 
   for (const tag of tags) {
+    const label = tagDisplayLabel(tag)
     const row = document.createElement('div')
     row.className = 'tag-item'
     row.dataset.tag = tag
@@ -1271,7 +2017,7 @@ function renderSidebarTags(): void {
     const check = document.createElement('input')
     check.type = 'checkbox'
     check.checked = !hidden.has(tag)
-    check.title = `Show ${tag}`
+    check.title = `Show ${label}`
     check.addEventListener('change', () => {
       void toggleTagVisibility(tag, check.checked)
     })
@@ -1280,9 +2026,9 @@ function renderSidebarTags(): void {
     color.type = 'button'
     color.className = 'tag-color-btn'
     color.dataset.tag = tag
-    color.style.background = colors[tag] || CAL_COLORS[0]
-    color.title = `Color for ${tag}`
-    color.setAttribute('aria-label', `Color for ${tag}`)
+    color.style.background = colorForTag(tag)
+    color.title = `Color for ${label}`
+    color.setAttribute('aria-label', `Color for ${label}`)
     color.addEventListener('click', (e) => {
       e.stopPropagation()
       openTagColorPicker(tag, color)
@@ -1290,7 +2036,7 @@ function renderSidebarTags(): void {
 
     const name = document.createElement('span')
     name.className = 'tag-name'
-    name.textContent = tag
+    name.textContent = label
 
     handle.addEventListener('dragstart', (e) => {
       tagDragFrom = tag
@@ -1380,9 +2126,19 @@ function previewTagColor(tag: string, color: string): void {
   if (!settings) return
   const hex = normalizeHexColor(color)
   if (!hex) return
-  settings = {
-    ...settings,
-    tagColors: { ...(settings.tagColors || {}), [tag]: hex }
+  if (tag.startsWith('merge:')) {
+    const mergeId = tag.slice('merge:'.length)
+    settings = {
+      ...settings,
+      tagMerges: (settings.tagMerges || []).map((m) =>
+        m.id === mergeId ? { ...m, color: hex } : m
+      )
+    }
+  } else {
+    settings = {
+      ...settings,
+      tagColors: { ...(settings.tagColors || {}), [tag]: hex }
+    }
   }
   syncTagColorButtons(tag, hex)
   if (colorPickerTag === tag && tagColorHex.value.toLowerCase() !== hex) {
@@ -1398,6 +2154,15 @@ async function commitTagColor(tag: string, color: string): Promise<void> {
   const hex = normalizeHexColor(color)
   if (!hex) return
   previewTagColor(tag, hex)
+  if (tag.startsWith('merge:')) {
+    const mergeId = tag.slice('merge:'.length)
+    settings = await api().saveSettings({
+      tagMerges: (settings?.tagMerges || []).map((m) =>
+        m.id === mergeId ? { ...m, color: hex } : m
+      )
+    })
+    return
+  }
   settings = await api().saveSettings({
     tagColors: { ...(settings?.tagColors || {}), [tag]: hex }
   })
@@ -1490,9 +2255,9 @@ function renderSettingsTags(): void {
   }
 
   const suppressed = suppressedTagSet()
-  const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
 
   for (const tag of tags) {
+    const label = tagDisplayLabel(tag)
     const row = document.createElement('div')
     row.className = 'settings-tag-item'
     if (suppressed.has(tag)) row.classList.add('is-suppressed')
@@ -1501,9 +2266,9 @@ function renderSettingsTags(): void {
     color.type = 'button'
     color.className = 'tag-color-btn'
     color.dataset.tag = tag
-    color.style.background = colors[tag] || CAL_COLORS[0]
-    color.title = `Color for ${tag}`
-    color.setAttribute('aria-label', `Color for ${tag}`)
+    color.style.background = colorForTag(tag)
+    color.title = `Color for ${label}`
+    color.setAttribute('aria-label', `Color for ${label}`)
     color.addEventListener('click', (e) => {
       e.stopPropagation()
       openTagColorPicker(tag, color)
@@ -1511,7 +2276,7 @@ function renderSettingsTags(): void {
 
     const name = document.createElement('span')
     name.className = 'settings-tag-name'
-    name.textContent = tag
+    name.textContent = label
 
     const show = document.createElement('label')
     show.className = 'settings-tag-show'
@@ -1673,14 +2438,23 @@ function fillEventContextTags(uid: string, ev: CalendarEvent): void {
     return
   }
 
-  const active = new Set(ev.categories || [])
+  const activeKeys = new Set(
+    settings
+      ? (ev.categories || [])
+          .map((raw) => raw.trim())
+          .filter(Boolean)
+          .map((raw) => resolveTagDisplay(raw, ev, settings!).key)
+      : ev.categories || []
+  )
   for (const tag of tags) {
+    const label = tagDisplayLabel(tag)
+    const isActive = activeKeys.has(tag)
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'ctx-tag-item'
     btn.setAttribute('role', 'menuitemcheckbox')
-    btn.setAttribute('aria-checked', active.has(tag) ? 'true' : 'false')
-    if (active.has(tag)) btn.classList.add('active')
+    btn.setAttribute('aria-checked', isActive ? 'true' : 'false')
+    if (isActive) btn.classList.add('active')
 
     const check = document.createElement('span')
     check.className = 'ctx-tag-check'
@@ -1691,7 +2465,7 @@ function fillEventContextTags(uid: string, ev: CalendarEvent): void {
     swatch.style.background = colorForTag(tag)
 
     const name = document.createElement('span')
-    name.textContent = tag
+    name.textContent = label
 
     btn.append(check, swatch, name)
     btn.addEventListener('click', (e) => {
@@ -1750,21 +2524,22 @@ function openEventContextMenu(uid: string, clientX: number, clientY: number): vo
   positionEventContextMenu(clientX, clientY)
 }
 
-function toggleEventTag(uid: string, tag: string): void {
+function toggleEventTag(uid: string, uiKey: string): void {
   const idx = events.findIndex((e) => e.uid === uid)
   if (idx < 0) return
-  const current = new Set(events[idx].categories || [])
-  if (current.has(tag)) current.delete(tag)
-  else current.add(tag)
-
-  const ordered = currentTagOrderList().filter((name) => current.has(name))
-  for (const name of current) {
-    if (!ordered.includes(name)) ordered.push(name)
+  const ev = events[idx]
+  const raw = settings ? rawTagForEventToggle(uiKey, ev, settings) : uiKey
+  if (!raw) {
+    setError('This merge has no matching tag on this event’s account.')
+    return
   }
+  const current = new Set(ev.categories || [])
+  if (current.has(raw)) current.delete(raw)
+  else current.add(raw)
 
   events[idx] = {
-    ...events[idx],
-    categories: ordered
+    ...ev,
+    categories: [...current]
   }
   markDirty(uid)
   const keepOpen = contextMenuEventUid === uid
@@ -1840,7 +2615,7 @@ async function duplicateEventFromMenu(uid: string): Promise<void> {
     location: src.location,
     description: src.description,
     categories: [...(src.categories || [])],
-    calendarUrl: src.calendarUrl || settings?.calendarUrl || undefined,
+    calendarUrl: src.calendarUrl || defaultCalendarUrl() || undefined,
     alarms: src.alarms ? src.alarms.map((a) => ({ ...a })) : undefined
   }
   events.push(clone)
@@ -1885,12 +2660,11 @@ function fromDateValue(value: string, endOfDay = false): Date {
 }
 
 function isLiveCalDav(): boolean {
+  if (!window.caldav || !settings) return false
+  const accounts = settings.accounts || []
+  if (accounts.some((a) => a.serverUrl && a.username && a.password)) return true
   return Boolean(
-    window.caldav &&
-      settings?.serverUrl &&
-      settings?.username &&
-      settings?.password &&
-      settings?.calendarUrl
+    settings.serverUrl && settings.username && settings.password && settings.calendarUrl
   )
 }
 
@@ -1913,7 +2687,7 @@ function canAutoRefresh(): boolean {
   if (!eventContextMenu.classList.contains('hidden')) return false
   if (!appPrompt.classList.contains('hidden')) return false
   if (!eventDetail.classList.contains('hidden')) return false
-  if (!settings?.serverUrl || !window.caldav) return false
+  if (!window.caldav || !isLiveCalDav()) return false
   return true
 }
 
@@ -2167,7 +2941,7 @@ function fillDetailTagsAndAlarms(ev: CalendarEvent): void {
       const swatch = document.createElement('span')
       swatch.className = 'swatch'
       swatch.style.background = colorForTag(tag)
-      chip.append(swatch, document.createTextNode(tag))
+      chip.append(swatch, document.createTextNode(tagDisplayLabel(tag)))
       tagsHost.appendChild(chip)
     }
   }
@@ -2244,7 +3018,7 @@ function openCreateEventDetail(start: Date, end: Date): void {
     end: end.toISOString(),
     allDay: false,
     categories: [],
-    calendarUrl: settings?.calendarUrl || undefined
+    calendarUrl: defaultCalendarUrl() || undefined
   }
   events.push(ev)
   markDirty(uid)
@@ -3323,8 +4097,10 @@ async function onTestConnection(): Promise<void> {
   const serverUrl = (document.getElementById('serverUrl') as HTMLInputElement).value.trim()
   const username = (document.getElementById('username') as HTMLInputElement).value.trim()
   const password = (document.getElementById('password') as HTMLInputElement).value
+  const accountId = (document.getElementById('account-edit-id') as HTMLInputElement).value.trim()
 
-  if (!serverUrl || !username || !password) {
+  const hasCreds = Boolean(serverUrl && username && password)
+  if (!hasCreds && !accountId) {
     setError('Fill in server URL, username, and password first.')
     return
   }
@@ -3333,21 +4109,20 @@ async function onTestConnection(): Promise<void> {
   setError(null)
   setStatus('Connecting…')
   try {
-    await api().saveSettings({
-      serverUrl,
-      username,
-      password,
-      theme: selectedTheme(),
-      ...readWorkSettingsFromForm()
-    })
-    const result = await api().testConnection()
-    knownCalendars = result.calendars
-    populateCalendarSelect(result.calendars, calendarSelect.value)
-    renderSidebarCalendars()
-    setStatus(`Connected. Found ${result.calendars.length} calendar(s).`)
-    if (result.calendars.length === 1) {
-      calendarSelect.value = result.calendars[0].url
+    const target: string | CaldavAccountCredentials = hasCreds
+      ? { serverUrl, username, password }
+      : accountId
+    const result = await api().testConnection(target)
+    if (draftEnabledCalendarUrls.length === 0) {
+      draftEnabledCalendarUrls = result.calendars.map((c) => c.url)
     }
+    renderAccountCalendarList(result.calendars)
+    const selected =
+      calendarSelect.value ||
+      (result.calendars.length === 1 ? result.calendars[0].url : '') ||
+      ''
+    populateCalendarSelect(result.calendars, selected)
+    setStatus(`Connected. Found ${result.calendars.length} calendar(s).`)
   } catch (err) {
     setStatus(null)
     setError(err instanceof Error ? err.message : String(err))
@@ -3358,28 +4133,20 @@ async function onTestConnection(): Promise<void> {
 
 async function onSaveSettings(event: Event): Promise<void> {
   event.preventDefault()
-  const serverUrl = (document.getElementById('serverUrl') as HTMLInputElement).value.trim()
-  const username = (document.getElementById('username') as HTMLInputElement).value.trim()
-  const password = (document.getElementById('password') as HTMLInputElement).value
-  const calendarUrl = calendarSelect.value
-  const selected = calendarSelect.selectedOptions[0]
-  const calendarDisplayName =
-    calendarUrl && selected?.textContent ? selected.textContent : ''
   const theme = selectedTheme()
   const work = readWorkSettingsFromForm()
+  const defaultUrl =
+    (document.getElementById('default-calendar-url') as HTMLSelectElement | null)?.value || ''
 
   applyTheme(theme)
 
   try {
     settings = await api().saveSettings({
-      serverUrl,
-      username,
-      password,
-      calendarUrl,
-      calendarDisplayName,
       theme,
+      defaultCalendarUrl: defaultUrl,
       ...work
     })
+    populateDefaultCalendarSelect()
     renderSidebarCalendars()
     setError(null)
     setStatus('Settings saved')
@@ -3497,6 +4264,29 @@ function bindUi(): void {
   })
   btnTest.addEventListener('click', () => void onTestConnection())
   settingsForm.addEventListener('submit', (e) => void onSaveSettings(e))
+  document.getElementById('btn-add-account')?.addEventListener('click', () => {
+    openAccountEditor(null)
+  })
+  document.getElementById('btn-save-account')?.addEventListener('click', () => {
+    void onSaveAccount()
+  })
+  document.getElementById('btn-cancel-account')?.addEventListener('click', () => {
+    closeAccountEditor()
+  })
+  document.getElementById('default-calendar-url')?.addEventListener('change', (e) => {
+    const value = (e.target as HTMLSelectElement).value
+    void (async () => {
+      settings = await api().saveSettings({ defaultCalendarUrl: value })
+      populateDefaultCalendarSelect()
+      renderSidebarCalendars()
+    })()
+  })
+  document.getElementById('btn-add-merge-member')?.addEventListener('click', () => {
+    appendTagMergeMemberRow()
+  })
+  document.getElementById('btn-save-tag-merge')?.addEventListener('click', () => {
+    void onSaveTagMerge()
+  })
   bindSettingsScrollSpy()
 
   document.getElementById('btn-check-updates')?.addEventListener('click', () => {
@@ -3677,11 +4467,10 @@ async function init(): Promise<void> {
     applyTheme(settings.theme || 'light')
     fillSettingsForm(settings)
 
-    if (settings.serverUrl && settings.username && settings.password && window.caldav) {
+    if (isLiveCalDav()) {
       try {
-        const result = await api().listCalendars()
-        knownCalendars = result
-        populateCalendarSelect(result, settings.calendarUrl)
+        knownCalendars = await api().listCalendars()
+        populateDefaultCalendarSelect()
         renderSidebarCalendars()
       } catch {
         // Keep offline UI if listing fails

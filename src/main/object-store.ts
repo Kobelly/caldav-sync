@@ -90,6 +90,18 @@ function persistNow(): void {
   renameSync(tmp, path)
 }
 
+/** Update fingerprint only — does not wipe objects (use clear/remove for that). */
+export function setObjectStoreFingerprint(fingerprint: string): void {
+  const store = loadStore()
+  if (store.fingerprint === fingerprint) return
+  store.fingerprint = fingerprint
+  schedulePersist()
+}
+
+/**
+ * If fingerprint changes, wipe the store (legacy single-account behavior).
+ * Prefer setObjectStoreFingerprint + selective removes for multi-account.
+ */
 export function ensureObjectStoreFingerprint(fingerprint: string): void {
   const store = loadStore()
   if (store.fingerprint === fingerprint) return
@@ -171,6 +183,26 @@ export function removeStoredObjects(hrefs: string[]): void {
   for (const href of hrefs) {
     if (store.objects[href]) {
       delete store.objects[href]
+      changed = true
+    }
+  }
+  if (changed) schedulePersist()
+}
+
+/** Drop objects + sync meta for specific calendars (account edit/remove). */
+export function removeStoredObjectsByCalendarUrls(calendarUrls: string[]): void {
+  if (calendarUrls.length === 0) return
+  const store = loadStore()
+  const set = new Set(calendarUrls)
+  let changed = false
+  for (const [href, obj] of Object.entries(store.objects)) {
+    if (!set.has(obj.calendarUrl)) continue
+    delete store.objects[href]
+    changed = true
+  }
+  for (const url of calendarUrls) {
+    if (store.calendars[url]) {
+      delete store.calendars[url]
       changed = true
     }
   }

@@ -28,24 +28,67 @@ export interface EventAlarm {
   description?: string
 }
 
-export interface CaldavSettings {
+export interface CaldavAccount {
+  id: string
+  label: string
   serverUrl: string
   username: string
   password: string
+  /** Calendars from this account shown in the grid */
+  enabledCalendarUrls: string[]
+  /** Preferred write calendar for this account */
   calendarUrl: string
   calendarDisplayName: string
+}
+
+export interface TagMergeMember {
+  accountId: string
+  /** Exact CATEGORIES value on that account’s events */
+  rawTag: string
+}
+
+/** UI identity that maps raw per-account tags to one label + color. */
+export interface TagMerge {
+  id: string
+  label: string
+  color: string
+  members: TagMergeMember[]
+}
+
+export interface CaldavSettings {
+  /**
+   * @deprecated Migrated into accounts[]; kept for older installs / sync mirrors.
+   */
+  serverUrl: string
+  /** @deprecated Migrated into accounts[] */
+  username: string
+  /** @deprecated Migrated into accounts[] */
+  password: string
+  /** @deprecated Prefer defaultCalendarUrl */
+  calendarUrl: string
+  /** @deprecated Prefer account.calendarDisplayName */
+  calendarDisplayName: string
+  /** CalDAV accounts (separate servers/credentials) */
+  accounts: CaldavAccount[]
+  /** Where new events are written (must be an enabled calendar URL) */
+  defaultCalendarUrl: string
   theme: ThemeMode
   tagColors: Record<string, string>
-  /** Sidebar filter: hide events that only have these tags */
+  /** Sidebar filter: hide events that only have these tags (raw or merge:id) */
   hiddenTags: string[]
   /**
    * Hide tags from sidebar + calendar color UI only.
    * Events stay visible; tag chrome (filter row / dots / tint) is suppressed.
    */
   suppressedTags: string[]
-  /** Tag names highest-priority first */
+  /** Tag names / merge ids highest-priority first */
   tagOrder: string[]
-  /** Calendars shown in the grid (multi-select) */
+  /** Cross-account tag display merges */
+  tagMerges: TagMerge[]
+  /**
+   * @deprecated Derived from accounts[].enabledCalendarUrls
+   * Calendars shown in the grid (multi-select)
+   */
   enabledCalendarUrls: string[]
   /** Inclusive start, minutes from midnight (0–1410), 30-min steps */
   workDayStart: number
@@ -80,6 +123,15 @@ export interface CalendarInfo {
   displayName: string
   description?: string
   color?: string
+  accountId?: string
+  accountLabel?: string
+}
+
+/** Draft credentials for test/list before an account is saved. */
+export interface CaldavAccountCredentials {
+  serverUrl: string
+  username: string
+  password: string
 }
 
 export interface CalendarEvent {
