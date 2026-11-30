@@ -25,6 +25,7 @@ import {
 import {
   accountIdForCalendarUrl,
   rawTagForEventToggle,
+  canonicalizeTagKey,
   resolveTagDisplay
 } from '../shared/tag-merges'
 import { eventToIcs, eventsToIcs, isRecurrenceInstance } from '../shared/ics-export'
@@ -1812,6 +1813,75 @@ function readTagMergeMembersFromEditor(): TagMergeMember[] {
   return members
 }
 
+function rewriteTagPrefsForMerge(
+  merge: TagMerge,
+  tagOrder: string[],
+  tagColors: Record<string, string>,
+  hiddenTags: string[],
+  suppressedTags: string[]
+): {
+  tagOrder: string[]
+  tagColors: Record<string, string>
+  hiddenTags: string[]
+  suppressedTags: string[]
+} {
+  const mergeKeyStr = `merge:${merge.id}`
+  const memberNames = new Set(merge.members.map((m) => m.rawTag.trim().toLowerCase()))
+  const isMember = (tag: string) => {
+    const t = tag.trim()
+    if (!t) return false
+    if (t === mergeKeyStr) return true
+    return memberNames.has(t.toLowerCase())
+  }
+
+  const nextOrder: string[] = []
+  let inserted = false
+  for (const tag of tagOrder) {
+    if (isMember(tag)) {
+      if (!inserted) {
+        nextOrder.push(mergeKeyStr)
+        inserted = true
+      }
+      continue
+    }
+    nextOrder.push(tag)
+  }
+  if (!inserted) nextOrder.push(mergeKeyStr)
+
+  const nextColors = { ...tagColors }
+  let inherited = nextColors[mergeKeyStr] || merge.color
+  for (const key of Object.keys(nextColors)) {
+    if (isMember(key) && key !== mergeKeyStr) {
+      if (!inherited) inherited = nextColors[key]
+      delete nextColors[key]
+    }
+  }
+  if (inherited) nextColors[mergeKeyStr] = inherited
+
+  const rewriteList = (list: string[]) => {
+    const out: string[] = []
+    let saw = false
+    for (const tag of list) {
+      if (isMember(tag)) {
+        if (!saw) {
+          out.push(mergeKeyStr)
+          saw = true
+        }
+        continue
+      }
+      out.push(tag)
+    }
+    return out
+  }
+
+  return {
+    tagOrder: nextOrder,
+    tagColors: nextColors,
+    hiddenTags: rewriteList(hiddenTags),
+    suppressedTags: rewriteList(suppressedTags)
+  }
+}
+
 async function onSaveTagMerge(): Promise<void> {
   const label = (document.getElementById('tag-merge-label') as HTMLInputElement).value.trim()
   const colorRaw = (document.getElementById('tag-merge-color') as HTMLInputElement).value
@@ -1828,8 +1898,18 @@ async function onSaveTagMerge(): Promise<void> {
   const id = editingMergeId || newLocalId('merge')
   const nextMerge: TagMerge = { id, label, color, members }
   const others = (settings?.tagMerges || []).filter((m) => m.id !== id)
+  const prefs = rewriteTagPrefsForMerge(
+    nextMerge,
+    settings?.tagOrder || [],
+    { ...(settings?.tagColors || {}) },
+    settings?.hiddenTags || [],
+    settings?.suppressedTags || []
+  )
   try {
-    settings = await api().saveSettings({ tagMerges: [...others, nextMerge] })
+    settings = await api().saveSettings({
+      tagMerges: [...others, nextMerge],
+      ...prefs
+    })
     resetTagMergeEditor()
     renderTagMergeList()
     renderSidebarTags()
@@ -1876,11 +1956,36 @@ function localDateFromIso(iso: string): Date {
 }
 
 function hiddenTagSet(): Set<string> {
-  return new Set(settings?.hiddenTags || [])
+  const merges = settings?.tagMerges || []
+  return new Set((settings?.hiddenTags || []).map((t) => canonicalizeTagKey(t, merges)))
 }
 
 function suppressedTagSet(): Set<string> {
-  return new Set(settings?.suppressedTags || [])
+  const merges = settings?.tagMerges || []
+  return new Set((settings?.suppressedTags || []).map((t) => canonicalizeTagKey(t, merges)))
+}
+
+/** One-shot: collapse raw member names in prefs after merges were added. */
+async function migrateTagPrefsForMerges(): Promise<void> {
+  if (!settings?.tagMerges?.length) return
+  let tagOrder = [...(settings.tagOrder || [])]
+  let tagColors = { ...(settings.tagColors || {}) }
+  let hiddenTags = [...(settings.hiddenTags || [])]
+  let suppressedTags = [...(settings.suppressedTags || [])]
+  let changed = false
+  for (const merge of settings.tagMerges) {
+    const before = JSON.stringify({ tagOrder, tagColors, hiddenTags, suppressedTags })
+    const next = rewriteTagPrefsForMerge(merge, tagOrder, tagColors, hiddenTags, suppressedTags)
+    tagOrder = next.tagOrder
+    tagColors = next.tagColors
+    hiddenTags = next.hiddenTags
+    suppressedTags = next.suppressedTags
+    if (JSON.stringify({ tagOrder, tagColors, hiddenTags, suppressedTags }) !== before) {
+      changed = true
+    }
+  }
+  if (!changed) return
+  settings = await api().saveSettings({ tagOrder, tagColors, hiddenTags, suppressedTags })
 }
 
 function matchesSearch(ev: CalendarEvent): boolean {
@@ -1945,17 +2050,19 @@ function hexToRgba(hex: string, alpha: number): string {
 }
 
 function colorForTag(tag: string): string {
-  if (tag.startsWith('merge:') && settings?.tagMerges?.length) {
-    const merge = settings.tagMerges.find((m) => m.id === tag.slice('merge:'.length))
+  const key = canonicalizeTagKey(tag, settings?.tagMerges || [])
+  if (key.startsWith('merge:') && settings?.tagMerges?.length) {
+    const merge = settings.tagMerges.find((m) => m.id === key.slice('merge:'.length))
     if (merge?.color) return merge.color
   }
   const colors = { ...DEFAULT_TAG_COLORS, ...(settings?.tagColors || {}) }
-  return colors[tag] || DEFAULT_TAG_COLORS[tag] || CAL_COLORS[0]
+  return colors[key] || colors[tag] || DEFAULT_TAG_COLORS[tag] || CAL_COLORS[0]
 }
 
 function tagDisplayLabel(key: string): string {
-  if (key.startsWith('merge:') && settings?.tagMerges?.length) {
-    const merge = settings.tagMerges.find((m) => m.id === key.slice('merge:'.length))
+  const canon = canonicalizeTagKey(key, settings?.tagMerges || [])
+  if (canon.startsWith('merge:') && settings?.tagMerges?.length) {
+    const merge = settings.tagMerges.find((m) => m.id === canon.slice('merge:'.length))
     if (merge?.label) return merge.label
   }
   return key
@@ -1963,7 +2070,9 @@ function tagDisplayLabel(key: string): string {
 
 function tagPriorityIndex(tag: string): number {
   const order = settings?.tagOrder || []
-  const idx = order.indexOf(tag)
+  const merges = settings?.tagMerges || []
+  const canon = canonicalizeTagKey(tag, merges)
+  const idx = order.findIndex((t) => canonicalizeTagKey(t, merges) === canon)
   return idx === -1 ? 10_000 : idx
 }
 
@@ -2028,28 +2137,22 @@ function discoveredTagsFromEvents(): string[] {
  * All tags we should remember in the UI: current events plus anything the user
  * already configured (colors / hide / suppress / order / merges). Range sync must not
  * make prefs look "reset" when a tag is only off-screen.
+ * Raw names that belong to a merge collapse to `merge:id` so both members don't show.
  */
 function rememberedTags(): string[] {
-  const names = new Set<string>(discoveredTagsFromEvents())
-  for (const merge of settings?.tagMerges || []) {
-    names.add(`merge:${merge.id}`)
-  }
-  for (const tag of settings?.tagOrder || []) {
+  const merges = settings?.tagMerges || []
+  const names = new Set<string>()
+  const add = (tag: string) => {
     const name = tag.trim()
-    if (name) names.add(name)
+    if (!name) return
+    names.add(canonicalizeTagKey(name, merges))
   }
-  for (const tag of Object.keys(settings?.tagColors || {})) {
-    const name = tag.trim()
-    if (name) names.add(name)
-  }
-  for (const tag of settings?.hiddenTags || []) {
-    const name = tag.trim()
-    if (name) names.add(name)
-  }
-  for (const tag of settings?.suppressedTags || []) {
-    const name = tag.trim()
-    if (name) names.add(name)
-  }
+  for (const tag of discoveredTagsFromEvents()) add(tag)
+  for (const merge of merges) add(`merge:${merge.id}`)
+  for (const tag of settings?.tagOrder || []) add(tag)
+  for (const tag of Object.keys(settings?.tagColors || {})) add(tag)
+  for (const tag of settings?.hiddenTags || []) add(tag)
+  for (const tag of settings?.suppressedTags || []) add(tag)
   return [...names].sort((a, b) => {
     const diff = tagPriorityIndex(a) - tagPriorityIndex(b)
     return diff !== 0 ? diff : tagDisplayLabel(a).localeCompare(tagDisplayLabel(b))
@@ -2062,11 +2165,16 @@ function discoveredTags(): string[] {
 }
 
 function orderedTagList(includeSuppressed: boolean): string[] {
+  const merges = settings?.tagMerges || []
   const suppressed = suppressedTagSet()
   const known = rememberedTags().filter((tag) => includeSuppressed || !suppressed.has(tag))
   const knownSet = new Set(known)
   const saved = settings?.tagOrder?.length ? settings.tagOrder : []
-  const ordered = saved.filter((tag) => knownSet.has(tag))
+  const ordered: string[] = []
+  for (const tag of saved) {
+    const canon = canonicalizeTagKey(tag, merges)
+    if (knownSet.has(canon) && !ordered.includes(canon)) ordered.push(canon)
+  }
   for (const tag of known) {
     if (!ordered.includes(tag)) ordered.push(tag)
   }
@@ -4620,6 +4728,7 @@ async function init(): Promise<void> {
 
   try {
     settings = await api().getSettings()
+    await migrateTagPrefsForMerges()
     applyTheme(settings.theme || 'light')
     fillSettingsForm(settings)
 

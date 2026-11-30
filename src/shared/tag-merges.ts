@@ -11,6 +11,8 @@ export function buildMergeLookup(
   for (const merge of merges) {
     for (const m of merge.members) {
       map.set(mergeKey(m.accountId, m.rawTag), merge)
+      // Case-insensitive fallback key (Exchange / Outlook casing drift).
+      map.set(mergeKey(m.accountId, m.rawTag.toLowerCase()), merge)
     }
   }
   return map
@@ -27,6 +29,48 @@ export function accountIdForCalendarUrl(
   return hit?.id || null
 }
 
+/** If a raw tag name is a member of any merge (any account), return that merge. */
+export function mergeForRawTag(rawTag: string, merges: TagMerge[]): TagMerge | null {
+  const needle = rawTag.trim().toLowerCase()
+  if (!needle) return null
+  for (const merge of merges) {
+    if (merge.members.some((m) => m.rawTag.trim().toLowerCase() === needle)) return merge
+  }
+  return null
+}
+
+/** Collapse raw member names / merge ids to a single UI key. */
+export function canonicalizeTagKey(key: string, merges: TagMerge[]): string {
+  const name = key.trim()
+  if (!name) return name
+  if (name.startsWith('merge:')) return name
+  const merge = mergeForRawTag(name, merges)
+  return merge ? `merge:${merge.id}` : name
+}
+
+function findMergeForEventTag(
+  rawTag: string,
+  accountId: string | null,
+  merges: TagMerge[]
+): TagMerge | null {
+  if (!accountId) {
+    // No account on the event — still collapse if the raw name is a known member.
+    return mergeForRawTag(rawTag, merges)
+  }
+  const lookup = buildMergeLookup(merges)
+  return (
+    lookup.get(mergeKey(accountId, rawTag)) ||
+    lookup.get(mergeKey(accountId, rawTag.toLowerCase())) ||
+    // Same merge, casing drifted on this account vs the saved member string.
+    merges.find(
+      (merge) =>
+        merge.members.some((m) => m.accountId === accountId) &&
+        merge.members.some((m) => m.rawTag.trim().toLowerCase() === rawTag.trim().toLowerCase())
+    ) ||
+    null
+  )
+}
+
 /** Display identity for a raw category on an event. */
 export function resolveTagDisplay(
   rawTag: string,
@@ -35,16 +79,14 @@ export function resolveTagDisplay(
 ): { key: string; label: string; color: string; mergeId?: string; rawTag: string } {
   const accountId = accountIdForCalendarUrl(event.calendarUrl, settings.accounts || [])
   const merges = settings.tagMerges || []
-  if (accountId) {
-    const merge = buildMergeLookup(merges).get(mergeKey(accountId, rawTag))
-    if (merge) {
-      return {
-        key: `merge:${merge.id}`,
-        label: merge.label,
-        color: merge.color,
-        mergeId: merge.id,
-        rawTag
-      }
+  const merge = findMergeForEventTag(rawTag, accountId, merges)
+  if (merge) {
+    return {
+      key: `merge:${merge.id}`,
+      label: merge.label,
+      color: merge.color,
+      mergeId: merge.id,
+      rawTag
     }
   }
   const colors = settings.tagColors || {}
