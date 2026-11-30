@@ -1194,6 +1194,23 @@ function defaultCalendarUrl(): string {
   return settings?.defaultCalendarUrl || settings?.calendarUrl || ''
 }
 
+/** Calendars currently visible in the grid (enabled and not filtered out). */
+function shownCalendarUrls(): string[] {
+  return allEnabledUrls().filter((url) => calendarIsShown(url))
+}
+
+/**
+ * Where new events are written. If the sidebar filter leaves exactly one
+ * calendar visible, prefer that over the saved default.
+ */
+function writeTargetCalendarUrl(): string {
+  const shown = shownCalendarUrls()
+  if (shown.length === 1) return shown[0]
+  const fallback = defaultCalendarUrl()
+  if (fallback && (shown.length === 0 || shown.includes(fallback))) return fallback
+  return shown[0] || fallback || ''
+}
+
 function renderSidebarCalendars(): void {
   calList.innerHTML = ''
 
@@ -3055,6 +3072,9 @@ function showAppPrompt(opts: {
     appPromptActions.appendChild(btn)
   }
 
+  // Keep the prompt as the last overlay child so paint order cannot bury it.
+  if (appPrompt.parentElement) appPrompt.parentElement.appendChild(appPrompt)
+
   appPrompt.classList.remove('hidden')
   appPrompt.removeAttribute('hidden')
   appPrompt.setAttribute('aria-hidden', 'false')
@@ -3308,7 +3328,7 @@ function openCreateEventDetail(start: Date, end: Date): void {
     end: end.toISOString(),
     allDay: false,
     categories: [],
-    calendarUrl: defaultCalendarUrl() || undefined
+    calendarUrl: writeTargetCalendarUrl() || undefined
   }
   events.push(ev)
   markDirty(uid)

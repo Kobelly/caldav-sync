@@ -460,30 +460,6 @@
       </div>
 
       <div
-        id="app-prompt"
-        class="event-detail app-prompt hidden"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="app-prompt-title"
-        aria-describedby="app-prompt-msg"
-        aria-hidden="true"
-        hidden
-      >
-        <div class="event-detail-card app-prompt-card" role="document">
-          <div class="event-detail-header">
-            <h2 id="app-prompt-title">Confirm</h2>
-            <button type="button" id="btn-app-prompt-close" class="icon-btn sm" aria-label="Cancel">
-              <i class="fa-solid fa-xmark" aria-hidden="true"></i>
-            </button>
-          </div>
-          <div class="app-prompt-body">
-            <p id="app-prompt-msg" class="app-prompt-msg"></p>
-            <div class="app-prompt-actions" id="app-prompt-actions"></div>
-          </div>
-        </div>
-      </div>
-
-      <div
         id="event-detail"
         class="event-detail hidden"
         role="dialog"
@@ -566,6 +542,31 @@
               </button>
             </div>
           </form>
+        </div>
+      </div>
+
+      <!-- After event-detail so paint order + z-index keep confirms on top -->
+      <div
+        id="app-prompt"
+        class="event-detail app-prompt hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="app-prompt-title"
+        aria-describedby="app-prompt-msg"
+        aria-hidden="true"
+        hidden
+      >
+        <div class="event-detail-card app-prompt-card" role="document">
+          <div class="event-detail-header">
+            <h2 id="app-prompt-title">Confirm</h2>
+            <button type="button" id="btn-app-prompt-close" class="icon-btn sm" aria-label="Cancel">
+              <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="app-prompt-body">
+            <p id="app-prompt-msg" class="app-prompt-msg"></p>
+            <div class="app-prompt-actions" id="app-prompt-actions"></div>
+          </div>
         </div>
       </div>
     </div>

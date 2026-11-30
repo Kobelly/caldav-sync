@@ -950,9 +950,14 @@ html[data-theme='dark'] .time-view-event-resize::after {
   display: none !important;
 }
 
-/* Overlay stack: detail < popovers < blocking prompts */
-.app-prompt {
-  z-index: 320;
+/*
+ * Confirm prompts reuse .event-detail. That class’s z-index must not win over
+ * .app-prompt (same specificity, later in the file) or confirms render under
+ * the event modal and become unreachable.
+ */
+.event-detail.app-prompt {
+  z-index: 400;
+  position: fixed;
 }
 
 .app-prompt-card {
@@ -2445,7 +2450,7 @@ select:focus {
 }
 
 .event-detail {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 220;
   background: var(--overlay);
