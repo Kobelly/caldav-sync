@@ -535,6 +535,19 @@ select {
   display: none;
 }
 
+/* Hour notation on events (Settings → Appearance) */
+html[data-show-event-times='false'] .event-chip .time,
+html[data-show-event-times='false'] .time-view-event .time {
+  display: none;
+}
+
+html[data-show-event-times='true'] .time-view-event.short .time {
+  display: block;
+  font-size: 0.58rem;
+  line-height: 1.1;
+  opacity: 0.85;
+}
+
 .time-view-scroll {
   flex: 1;
   min-height: 0;
@@ -2264,6 +2277,10 @@ html[data-theme='dark'] .event-chip.tag-colored {
 .settings-tag-show input[type='checkbox']:focus-visible {
   outline: 2px solid var(--accent-soft);
   outline-offset: 2px;
+}
+
+.appearance-extras {
+  margin-top: 0.85rem;
 }
 
 fieldset.theme-fieldset {

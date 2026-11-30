@@ -168,6 +168,7 @@ const defaultSettings = (): CaldavSettings => ({
   accounts: [],
   defaultCalendarUrl: '',
   theme: 'light',
+  showEventTimes: false,
   tagColors: {},
   hiddenTags: [],
   suppressedTags: [],
@@ -253,6 +254,7 @@ function mergeSettings(raw: Partial<CaldavSettings> | null | undefined): CaldavS
     workDayStart,
     workDayEnd,
     workDays: normalizeWorkDays(raw?.workDays),
+    showEventTimes: Boolean(raw?.showEventTimes),
     autoCheckUpdates: raw?.autoCheckUpdates !== false,
     autoDownloadUpdates: Boolean(raw?.autoDownloadUpdates),
     allowPrereleaseUpdates: Boolean(raw?.allowPrereleaseUpdates),
@@ -758,6 +760,12 @@ function applyTheme(theme: ThemeMode): void {
   }
 }
 
+function applyShowEventTimes(show: boolean): void {
+  document.documentElement.setAttribute('data-show-event-times', show ? 'true' : 'false')
+  const input = document.getElementById('showEventTimes') as HTMLInputElement | null
+  if (input) input.checked = show
+}
+
 function selectedTheme(): ThemeMode {
   const checked = settingsForm.querySelector('input[name="theme"]:checked') as HTMLInputElement | null
   return checked?.value === 'dark' ? 'dark' : 'light'
@@ -1094,6 +1102,7 @@ function fillSettingsForm(data: CaldavSettings): void {
     data.allowPrereleaseUpdates
   )
   applyTheme(data.theme || 'light')
+  applyShowEventTimes(Boolean(data.showEventTimes))
   populateWorkHourSelects(data)
   populateWorkDays(data)
   closeAccountEditor()
@@ -3352,10 +3361,13 @@ function makeEventChip(ev: CalendarEvent): HTMLDivElement {
     icon.setAttribute('aria-hidden', 'true')
     titleRow.appendChild(icon)
   }
-  const time = document.createElement('div')
-  time.className = 'time'
-  time.textContent = timeLabel
-  body.append(titleRow, time)
+  body.appendChild(titleRow)
+  if (!ev.allDay) {
+    const time = document.createElement('div')
+    time.className = 'time'
+    time.textContent = timeLabel
+    body.appendChild(time)
+  }
   chip.appendChild(body)
   applyEventTagAccent(chip, ev)
   bindEventContextMenu(chip, ev.uid)
@@ -4428,6 +4440,15 @@ function bindUi(): void {
       void api().saveSettings({ theme })
     })
   }
+
+  document.getElementById('showEventTimes')?.addEventListener('change', (e) => {
+    const show = (e.target as HTMLInputElement).checked
+    applyShowEventTimes(show)
+    void (async () => {
+      settings = await api().saveSettings({ showEventTimes: show })
+      renderCalendar()
+    })()
+  })
 
   const workStart = document.getElementById('workDayStart') as HTMLSelectElement
   const workEnd = document.getElementById('workDayEnd') as HTMLSelectElement

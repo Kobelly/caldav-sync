@@ -73,6 +73,8 @@ export interface CaldavSettings {
   /** Where new events are written (must be an enabled calendar URL) */
   defaultCalendarUrl: string
   theme: ThemeMode
+  /** Show 15:00 – 16:00 on calendar event chips and blocks */
+  showEventTimes: boolean
   tagColors: Record<string, string>
   /** Sidebar filter: hide events that only have these tags (raw or merge:id) */
   hiddenTags: string[]
